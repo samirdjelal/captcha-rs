@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v1.0.0 (2026-12-03)
+
+Major clean-break architectural redesign establishing a unified, idiomatic, zero-`unsafe` Rust 2024 CAPTCHA platform.
+
+### Breaking Changes
+
+- **Unified Engine & Service Architecture**: Replaced `Captcha`, `CaptchaBuilder`, `as_token`, `as_tuple`, and `verify` with a clean layered module tree (`core`, `token`, `text`, `pow`, `puzzle`, `macros`) centered on the [`Engine`] trait and unified [`CaptchaService<E, C>`].
+- **Lazy `TextChallenge` & `Result` API**: Encapsulated challenge state behind getter methods (`answer()`, `prompt()`, `width()`, `height()`, `is_dark()`, `to_image()`) with lazy `OnceLock` rasterization (zero pixel rendering for SVG/Audio) and typed `Result<_, CaptchaError>` / `Result<(), VerifyError>` everywhere.
+- **Per-Format Encoding Options**: Removed `compression: u8` from builders in favor of `ImageFormat::Jpeg { quality }`, `ImageFormat::Png`, and `ImageFormat::Webp`.
+- **Secure Modern Defaults**: `TextEngine::default()` and `TextEngine::builder()` now default to `Difficulty::Medium` with modern slate-gradient `Theme::Light`/`Theme::Dark` (use `Difficulty::Minimal` for ultra-fast upright layouts).
+- **Pure-Rust Default Crypto & Balanced Features**: Default features are now `default = ["text", "jpeg", "svg", "token"]` with pure-Rust, zero-`ring`, WASM-ready `HmacTokenCodec` as default; RFC 7519 JWTs moved behind the opt-in `jwt` feature (`JwtTokenCodec`).
+
+### Added
+
+- **Unified `Engine` Trait & `CaptchaService<E, C>`**: Single reusable, `Clone + Send + Sync` service supporting `TextEngine`, `PowEngine`, `SliderEngine`, `RotateEngine`, and custom user engines with cross-engine `DomainMismatch` protection, configurable `ttl`/`leeway`, and pluggable `TokenCodec`.
+- **Sync & Zero-Dep Async Replay Protection**: Added `ReplayStore`, zero-dependency `AsyncReplayStore` (`verify_async`), and bounded `InMemoryReplayStore` implementing both traits.
+- **Anti-OCR Rendering & Visual Redesign**:
+  - Per-character affine rotation, shear/skew, scale jitter, `(x, y)` jitter, controlled overlap, bilinear `Wave` & `Elastic` warps with 1D trig LUTs, warped `GhostGrid`, anti-aliased `BezierLines`, `Ellipses`, and translucent `Dots`.
+  - Five tuned presets: `Difficulty::{Minimal, Easy, Medium, Hard, Extreme}` and `ChallengeMode::{Alphanumeric, Numeric, Math}`.
+  - Composable `Filter` trait + `FnFilter` closure adapter + `GaussianNoise` / `SaltAndPepper`.
+- **Open-Licensed Multi-Font Pool & Custom Themes**: Added `FontPool` backed by 3 bundled SIL OFL-1.1 Liberation fonts (`LiberationSans-Bold`, `LiberationSerif-Bold`, `LiberationMono-Bold`), plus `Color::from_hex`, `Palette` with diagonal gradients, and contrast-aware drop shadows.
+- **Multi-Format & Accessible Outputs**: `JPEG`, `PNG`, `WebP`, zero-dep pure-Rust vector `SVG` (from `ab_glyph` outlines, `~90 µs` full issue + SVG), and zero-dep pure-Rust 16 kHz mono 16-bit PCM `WAV` formant audio.
+- **Next-Gen Challenge Engines**:
+  - `pow`: `PowEngine` (works both via `CaptchaService` and as a drop-in `<altcha-widget>` issuer/verifier) compiling with **zero graphics crates** when used standalone.
+  - `puzzle`: Interactive `SliderEngine` jigsaw cutouts and `RotateEngine` circular rotation puzzles (bilinear anti-aliased rotation, 360° wraparound verification).
+- **Zero-Proc-Macro Declarative Macros**: `captcha!`, `text_engine!`, `palette!`, `filters!`, and `font_pool!`.
+- **Optional `serde` Feature**: `Serialize`/`Deserialize` on `ImageFormat`, `Difficulty`, `ChallengeMode`, `Color`, and `GlyphTransform`.
+- **Full Crate Quality Guards**: `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `docs.rs` feature badges, and zero-dependency `--no-default-features` compilation.
+
+### Security
+
+- Replaced proprietary `fonts/arial.ttf` with SIL OFL-1.1 Liberation fonts (`fonts/OFL-1.1.txt`).
+- Domain-separated key derivation (`SHA-256(domain || secret)`), per-token 128-bit `jti` salt, constant-time comparisons (`subtle`), strict `leeway = 0`, redacted `SecretKey` debug formatting, and cross-engine token domain binding.
+
+### Changed
+
+- Disabled default features on `imageproc` (`default-features = false, features = ["text"]`) and made graphics/crypto crates optional, eliminating 60+ unnecessary transitive crates.
+- Redesigned README, hero banner (`images/banner.png`), gallery assets, examples, and honest Criterion benchmarks (render-only vs. end-to-end issue + encode).
+
 ## v0.5.0 (2026-03-01)
 
 ### Added

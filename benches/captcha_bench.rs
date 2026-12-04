@@ -1,58 +1,49 @@
-use captcha_rs::CaptchaBuilder;
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use captcha_rs::prelude::*;
+use criterion::{Criterion, criterion_group, criterion_main};
 
-fn bench_captcha_generation(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Captcha Generation");
+fn bench_captcha(c: &mut Criterion) {
+    let minimal = TextEngine::minimal();
+    let medium = TextEngine::medium();
+    let hard = TextEngine::hard();
+    let service = CaptchaService::new(medium.clone(), SecretKey::new("bench-secret"));
 
-    group.bench_function("default", |b| {
+    let mut render = c.benchmark_group("Render Only");
+    render.bench_function("minimal_raster", |b| {
+        b.iter(|| minimal.generate().into_image());
+    });
+    render.bench_function("medium_raster", |b| {
+        b.iter(|| medium.generate().into_image());
+    });
+    render.bench_function("hard_raster", |b| {
+        b.iter(|| hard.generate().into_image());
+    });
+    #[cfg(feature = "svg")]
+    render.bench_function("medium_svg_zero_raster", |b| {
+        b.iter(|| medium.generate().to_svg());
+    });
+    render.finish();
+
+    let mut e2e = c.benchmark_group("End-to-End (Issue + Encode)");
+    e2e.bench_function("minimal_jpeg_data_uri", |b| {
+        b.iter(|| minimal.generate().to_jpeg_data_uri(80).unwrap());
+    });
+    e2e.bench_function("medium_issue_and_jpeg_uri", |b| {
         b.iter(|| {
-            CaptchaBuilder::new()
-                .length(5)
-                .width(130)
-                .height(40)
-                .build();
+            let issued = service.issue().unwrap();
+            let uri = issued.challenge.to_jpeg_data_uri(80).unwrap();
+            (uri, issued.token)
         });
     });
-
-    group.bench_function("high_complexity", |b| {
+    #[cfg(feature = "svg")]
+    e2e.bench_function("medium_issue_and_svg", |b| {
         b.iter(|| {
-            CaptchaBuilder::new()
-                .length(5)
-                .width(200)
-                .height(70)
-                .complexity(10) // Max complexity (noise)
-                .build();
+            let issued = service.issue().unwrap();
+            let svg = issued.challenge.to_svg();
+            (svg, issued.token)
         });
     });
-
-    group.bench_function("high_distortion", |b| {
-        b.iter(|| {
-            CaptchaBuilder::new()
-                .length(5)
-                .width(200)
-                .height(70)
-                .distortion(15) // High wavy distortion
-                .build();
-        });
-    });
-
-    group.bench_function("extreme_all", |b| {
-        b.iter(|| {
-            CaptchaBuilder::new()
-                .length(8)
-                .width(300)
-                .height(100)
-                .complexity(10)
-                .distortion(20)
-                .drop_shadow(true)
-                .interference_lines(10)
-                .interference_ellipses(10)
-                .build();
-        });
-    });
-
-    group.finish();
+    e2e.finish();
 }
 
-criterion_group!(benches, bench_captcha_generation);
+criterion_group!(benches, bench_captcha);
 criterion_main!(benches);

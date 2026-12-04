@@ -1,424 +1,88 @@
 #![doc(html_root_url = "https://docs.rs/captcha-rs/latest")]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Generate a verification image.
+//! Modern, fast, zero-`unsafe` CAPTCHA engine for Rust.
 //!
+//! `captcha-rs` provides a clean, unified architecture across visual text & math CAPTCHAs,
+//! pure-Rust vector SVG, PCM WAV audio, ALTCHA-compatible Proof-of-Work, and interactive
+//! slider/rotate puzzles — all backed by a single domain-separated, replay-protected
+//! [`CaptchaService`].
+//!
+//! # Quick Start
 //! ```rust
-//! use captcha_rs::{CaptchaBuilder};
+//! use captcha_rs::prelude::*;
+//! use std::time::Duration;
 //!
-//! let captcha = CaptchaBuilder::new()
-//!     .length(5)
-//!     .width(130)
-//!     .height(40)
-//!     .dark_mode(false)
-//!     .complexity(1) // min: 1, max: 10
-//!     .compression(40) // min: 1, max: 99
-//!     .build();
+//! // 1. Create a reusable, thread-safe service (share via Axum State / Actix Data)
+//! let service = CaptchaService::new(TextEngine::medium(), SecretKey::new("server-secret"))
+//!     .ttl(Duration::from_secs(300))
+//!     .replay_store(InMemoryReplayStore::new(100_000));
 //!
-//! println!("text: {}", captcha.text);
-//! let base_img = captcha.to_base64();
-//! println!("base_img: {}", base_img);
+//! // 2. Issue a lazy challenge + pure-Rust HMAC-SHA256 token
+//! let issued = service.issue().expect("issue challenge");
+//! let svg = issued.challenge.to_svg();                          // zero pixel rasterization
+//! let jpeg = issued.challenge.to_jpeg_data_uri(80).unwrap();    // lazily rasterized & cached
+//! assert!(svg.starts_with("<svg "));
+//! assert!(jpeg.starts_with("data:image/jpeg;base64,"));
+//!
+//! // 3. Verify once (subsequent attempts return Err(VerifyError::Replayed))
+//! let answer = issued.challenge.answer().to_owned();
+//! assert!(service.verify(issued.token(), &answer).is_ok());
+//! assert_eq!(service.verify(issued.token(), &answer), Err(VerifyError::Replayed));
 //! ```
-use image::DynamicImage;
-use imageproc::noise::{gaussian_noise_mut, salt_and_pepper_noise_mut};
-use rand::{Rng, rng};
 
-use crate::captcha::{
-    cyclic_write_character, draw_interference_ellipse, draw_interference_line, get_image,
-    to_base64_str,
+pub mod core;
+pub mod error;
+pub mod macros;
+pub mod prelude;
+#[cfg(any(feature = "text", feature = "puzzle"))]
+mod rng;
+
+#[cfg(feature = "token")]
+#[cfg_attr(docsrs, doc(cfg(feature = "token")))]
+pub mod token;
+
+#[cfg(feature = "text")]
+#[cfg_attr(docsrs, doc(cfg(feature = "text")))]
+pub mod text;
+
+#[cfg(feature = "pow")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pow")))]
+pub mod pow;
+
+#[cfg(feature = "puzzle")]
+#[cfg_attr(docsrs, doc(cfg(feature = "puzzle")))]
+pub mod puzzle;
+
+// ------------------------------------------------------------------
+// Top-Level Re-Exports
+// ------------------------------------------------------------------
+
+pub use core::{
+    AsyncReplayStore, Engine, ImageFormat, InMemoryReplayStore, ReplayFuture, ReplayStore,
+    SecretKey,
+};
+pub use error::{CaptchaError, VerifyError};
+
+#[cfg(feature = "token")]
+pub use token::{CaptchaService, HmacTokenCodec, IssuedChallenge, TokenCodec, TokenPayload};
+
+#[cfg(feature = "jwt")]
+pub use token::JwtTokenCodec;
+
+#[cfg(feature = "text")]
+pub use text::{
+    BASIC_CHAR, ChallengeMode, Color, Difficulty, Filter, FontPool, GlyphTransform, NUMERIC_CHAR,
+    Palette, TextChallenge, TextEngine, TextEngineBuilder, TextSecret, Theme,
 };
 
-mod captcha;
-
-pub use captcha::{JPEG_DATA_URI_PREFIX, is_empty_base64};
-
-pub struct Captcha {
-    pub text: String,
-    pub image: DynamicImage,
-    pub compression: u8,
-    pub dark_mode: bool,
-}
-
-#[cfg(feature = "stateless")]
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct Claims {
-    hash: String,
-    exp: usize,
-}
-
-impl Captcha {
-    pub fn to_base64(&self) -> String {
-        to_base64_str(&self.image, self.compression)
-    }
-
-    #[cfg(feature = "stateless")]
-    pub fn as_token(&self, secret: &str, expiration_seconds: u64) -> Option<String> {
-        use jsonwebtoken::{EncodingKey, Header, encode};
-        use sha2::{Digest, Sha256};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let exp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_secs()
-            + expiration_seconds;
-
-        let mut hasher = Sha256::new();
-        hasher.update(secret.as_bytes());
-        hasher.update(self.text.to_lowercase().as_bytes());
-        let hash_result = hasher.finalize();
-        let hash = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            hash_result,
-        );
-
-        let claims = Claims {
-            hash,
-            exp: exp as usize,
-        };
-
-        encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
-        )
-        .ok()
-    }
-
-    #[cfg(feature = "stateless")]
-    pub fn as_tuple(&self, secret: &str, expiration_seconds: u64) -> Option<(String, String)> {
-        self.as_token(secret, expiration_seconds)
-            .map(|token| (self.to_base64(), token))
-    }
-}
-
-#[cfg(feature = "stateless")]
-pub fn verify(token: &str, provided_solution: &str, secret: &str) -> Option<bool> {
-    use jsonwebtoken::{DecodingKey, Validation, decode};
-    use sha2::{Digest, Sha256};
-
-    let token_data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::default(),
-    )
-    .ok()?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(secret.as_bytes());
-    hasher.update(provided_solution.to_lowercase().as_bytes());
-    let expected_hash_result = hasher.finalize();
-    let expected_hash = base64::Engine::encode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        expected_hash_result,
-    );
-
-    Some(token_data.claims.hash == expected_hash)
-}
-
-#[derive(Default)]
-pub struct CaptchaBuilder {
-    text: Option<String>,
-    length: usize,
-    characters: Vec<char>,
-    width: u32,
-    height: u32,
-    dark_mode: bool,
-    complexity: u32,
-    compression: u8,
-    drop_shadow: bool,
-    interference_lines: usize,
-    interference_ellipses: usize,
-    distortion: u32,
-}
-
-impl CaptchaBuilder {
-    pub fn new() -> Self {
-        CaptchaBuilder {
-            text: None,
-            length: 5,
-            characters: captcha::BASIC_CHAR.to_vec(),
-            width: 130,
-            height: 40,
-            dark_mode: false,
-            complexity: 1,
-            compression: 40,
-            drop_shadow: false,
-            interference_lines: 2,
-            interference_ellipses: 2,
-            distortion: 0,
-        }
-    }
-
-    pub fn text(mut self, text: String) -> Self {
-        self.text = Some(text.chars().take(32).collect());
-        self
-    }
-
-    pub fn length(mut self, length: usize) -> Self {
-        self.length = length.clamp(1, 32);
-        self
-    }
-
-    pub fn chars(mut self, chars: Vec<char>) -> Self {
-        self.characters = chars;
-        self
-    }
-
-    pub fn width(mut self, width: u32) -> Self {
-        self.width = width.clamp(30, 2000);
-        self
-    }
-
-    pub fn height(mut self, height: u32) -> Self {
-        self.height = height.clamp(20, 2000);
-        self
-    }
-
-    pub fn dark_mode(mut self, dark_mode: bool) -> Self {
-        self.dark_mode = dark_mode;
-        self
-    }
-
-    pub fn complexity(mut self, complexity: u32) -> Self {
-        self.complexity = complexity.clamp(1, 10);
-        self
-    }
-
-    pub fn compression(mut self, compression: u8) -> Self {
-        self.compression = compression.clamp(1, 99);
-        self
-    }
-
-    pub fn drop_shadow(mut self, drop_shadow: bool) -> Self {
-        self.drop_shadow = drop_shadow;
-        self
-    }
-
-    pub fn interference_lines(mut self, lines: usize) -> Self {
-        self.interference_lines = lines.min(100);
-        self
-    }
-
-    pub fn interference_ellipses(mut self, ellipses: usize) -> Self {
-        self.interference_ellipses = ellipses.min(100);
-        self
-    }
-
-    pub fn distortion(mut self, distortion: u32) -> Self {
-        self.distortion = distortion.min(100);
-        self
-    }
-
-    pub fn build(self) -> Captcha {
-        let text = match self.text {
-            Some(t) if !t.is_empty() => t,
-            _ => captcha::get_captcha(self.length, &self.characters).join(""),
-        };
-
-        // Create a background image
-        let mut image = get_image(self.width, self.height, self.dark_mode);
-
-        let res: Vec<String> = text.chars().map(|x| x.to_string()).collect();
-
-        // Loop to write the verification code string into the background image
-        cyclic_write_character(&res, &mut image, self.dark_mode, self.drop_shadow);
-
-        if self.distortion > 0 {
-            captcha::apply_wavy_distortion(&mut image, self.distortion);
-        }
-
-        // Draw interference lines
-        for _ in 0..self.interference_lines {
-            draw_interference_line(&mut image, self.dark_mode);
-        }
-
-        // Draw distraction circles
-        draw_interference_ellipse(self.interference_ellipses, &mut image, self.dark_mode);
-
-        if self.complexity > 1 {
-            let mut rng = rng();
-
-            gaussian_noise_mut(
-                &mut image,
-                (self.complexity - 1) as f64,
-                ((5 * self.complexity) - 5) as f64,
-                rng.random::<u64>(),
-            );
-
-            salt_and_pepper_noise_mut(
-                &mut image,
-                (0.002 * self.complexity as f64) - 0.002,
-                rng.random::<u64>(),
-            );
-        }
-
-        Captcha {
-            text,
-            image: DynamicImage::ImageRgb8(image),
-            compression: self.compression,
-            dark_mode: self.dark_mode,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::CaptchaBuilder;
-
-    #[test]
-    fn it_detects_empty_base64_prefix() {
-        assert!(crate::is_empty_base64(crate::JPEG_DATA_URI_PREFIX));
-        assert!(!crate::is_empty_base64("data:image/jpeg;base64,abc"));
-
-        let captcha = CaptchaBuilder::new()
-            .text(String::from("ok"))
-            .width(130)
-            .height(40)
-            .build();
-        assert!(!crate::is_empty_base64(&captcha.to_base64()));
-    }
-
-    #[test]
-    fn it_generates_a_captcha() {
-        let _dark_mode = false;
-        let _text_length = 5;
-        let _width = 130;
-        let _height = 40;
-
-        let start = std::time::Instant::now();
-
-        let captcha = CaptchaBuilder::new()
-            .text(String::from("based"))
-            .width(200)
-            .height(70)
-            .dark_mode(false)
-            .build();
-
-        let duration = start.elapsed();
-        println!("Time elapsed in generating captcha() is: {:?}", duration);
-
-        assert_eq!(captcha.text.len(), 5);
-        let base_img = captcha.to_base64();
-        assert!(base_img.starts_with("data:image/jpeg;base64,"));
-        println!("text: {}", captcha.text);
-        println!("base_img: {}", base_img);
-    }
-
-    #[test]
-    fn it_generates_captcha_using_builder() {
-        let start = std::time::Instant::now();
-        let captcha = CaptchaBuilder::new()
-            .length(5)
-            .width(200)
-            .height(70)
-            .dark_mode(false)
-            .complexity(5)
-            .compression(40)
-            .build();
-
-        let duration = start.elapsed();
-        println!("Time elapsed in generating captcha() is: {:?}", duration);
-
-        assert_eq!(captcha.text.len(), 5);
-        let base_img = captcha.to_base64();
-        assert!(base_img.starts_with("data:image/jpeg;base64,"));
-        println!("text: {}", captcha.text);
-        println!("base_img: {}", base_img);
-    }
-
-    #[test]
-    fn it_handles_empty_text_and_small_dimensions() {
-        let captcha = CaptchaBuilder::new()
-            .text(String::new())
-            .width(10)
-            .height(10)
-            .compression(0)
-            .build();
-
-        assert!(!captcha.text.is_empty());
-        let base_img = captcha.to_base64();
-        assert!(base_img.starts_with("data:image/jpeg;base64,"));
-    }
-
-    #[test]
-    fn it_generates_captcha_with_distortion() {
-        let captcha = CaptchaBuilder::new()
-            .text(String::from("wavy"))
-            .width(200)
-            .height(70)
-            .distortion(5)
-            .build();
-
-        assert_eq!(captcha.text, "wavy");
-        let base_img = captcha.to_base64();
-        assert!(base_img.starts_with("data:image/jpeg;base64,"));
-    }
-
-    #[test]
-    fn it_generates_captcha_with_custom_interference_and_shadow() {
-        let captcha = CaptchaBuilder::new()
-            .text(String::from("shadow"))
-            .width(200)
-            .height(70)
-            .drop_shadow(true)
-            .interference_lines(5)
-            .interference_ellipses(5)
-            .build();
-
-        assert_eq!(captcha.text, "shadow");
-        let base_img = captcha.to_base64();
-        assert!(base_img.starts_with("data:image/jpeg;base64,"));
-    }
-
-    #[test]
-    fn it_generates_captcha_with_custom_characters() {
-        let captcha = CaptchaBuilder::new()
-            .chars(vec!['A', 'B'])
-            .length(10)
-            .width(200)
-            .height(70)
-            .build();
-
-        assert_eq!(captcha.text.len(), 10);
-        assert!(captcha.text.chars().all(|c| c == 'A' || c == 'B'));
-        let base_img = captcha.to_base64();
-        assert!(base_img.starts_with("data:image/jpeg;base64,"));
-    }
-
-    #[test]
-    #[cfg(feature = "stateless")]
-    fn it_generates_and_verifies_jwt() {
-        let captcha = CaptchaBuilder::new()
-            .text(String::from("TestJWT"))
-            .width(200)
-            .height(70)
-            .build();
-
-        let secret = "supersecretkey";
-
-        // Test as_tuple
-        let (base64, tuple_token) = captcha
-            .as_tuple(secret, 60)
-            .expect("Failed to create tuple");
-        assert!(base64.starts_with("data:image/jpeg;base64,"));
-        assert!(!tuple_token.is_empty());
-
-        let token = captcha.as_token(secret, 60).expect("Failed to create JWT");
-
-        // Valid test
-        let result = crate::verify(&token, "testjwt", secret).expect("Failed to verify JWT");
-        assert!(result);
-
-        // Invalid solution test
-        let invalid_result = crate::verify(&token, "wrong", secret);
-        assert_eq!(invalid_result.unwrap(), false);
-
-        // Invalid secret test
-        let invalid_secret_result = crate::verify(&token, "testjwt", "wrongsecret");
-        assert!(invalid_secret_result.is_none());
-
-        // Invalid token test
-        let invalid_token_result = crate::verify("invalid_token_string", "testjwt", secret);
-        assert!(invalid_token_result.is_none());
-    }
-}
+#[cfg(feature = "pow")]
+pub use pow::{AltchaChallenge, AltchaSolution, PowChallenge, PowEngine, PowSecret};
+
+#[cfg(feature = "puzzle")]
+pub use puzzle::{
+    RotateBuilder, RotateChallenge, RotateEngine, RotateSecret, SliderBuilder, SliderChallenge,
+    SliderEngine, SliderSecret,
+};

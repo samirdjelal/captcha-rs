@@ -1,66 +1,44 @@
-use captcha_rs::{CaptchaBuilder, verify};
+use captcha_rs::prelude::*;
+use std::time::Duration;
 
-fn main() {
-    // A secret key used to sign the verification token.
-    // In a real application, this should be stored securely (e.g., environment variables).
-    let secret = "my-super-secret-key";
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let secret = SecretKey::new("my-super-secret-key");
+    let store = InMemoryReplayStore::new(100_000);
 
-    println!("--- Captcha Stateless Verification Example ---");
+    // 1. Create a reusable, thread-safe service with pure-Rust HMAC-SHA256 tokens
+    let service = CaptchaService::new(TextEngine::medium(), secret)
+        .ttl(Duration::from_secs(300))
+        .replay_store(store);
 
-    // 1. Generate a new captcha
-    let captcha = CaptchaBuilder::new()
-        .length(5)
-        .width(200)
-        .height(70)
-        .dark_mode(false)
-        .complexity(5)
-        .build();
+    println!("--- captcha-rs Stateless Verification ---");
 
-    println!("Generated Captcha Text: {}", captcha.text);
+    // 2. Issue challenge + signed token (lazy rendering: pixels render only when requested)
+    let issued = service.issue()?;
+    let jpeg_uri = issued.challenge.to_jpeg_data_uri(80)?;
+    let answer = issued.challenge.answer().to_owned();
 
-    // 2. Generate a verification token (stateless)
-    // We'll set an expiration time of 5 minutes (300 seconds)
-    // as_tuple returns (base64_image, token)
-    let (image_base64, token) = captcha
-        .as_tuple(secret, 300)
-        .expect("Failed to generate stateless token. Make sure 'stateless' feature is enabled.");
+    println!("Prompt: {}", issued.challenge.prompt());
+    println!("Answer: {answer}");
+    println!("JPEG URI (truncated): {}...", &jpeg_uri[..50]);
+    println!("Token: {}", issued.token());
 
-    println!("Base64 Image (truncated): {}...", &image_base64[..50]);
-    println!("Verification Token: {}", token);
+    // 3. Wrong solution fails without burning the token
+    assert_eq!(
+        service.verify(issued.token(), "wrong123"),
+        Err(VerifyError::WrongSolution)
+    );
+    println!("\nWrong solution rejected as expected.");
 
-    println!("\n--- Verification Scenario ---");
+    // 4. Correct solution succeeds (case-insensitive by default) and burns the token
+    service.verify(issued.token(), &answer.to_lowercase())?;
+    println!("Correct solution verified!");
 
-    // 3. Simulate user providing the correct solution
-    let user_solution = captcha.text.to_lowercase(); // Captcha comparison is case-insensitive
-    println!("User provides solution: {}", user_solution);
+    // 5. Replaying the same solved token is blocked
+    assert_eq!(
+        service.verify(issued.token(), &answer),
+        Err(VerifyError::Replayed)
+    );
+    println!("Replay attack blocked (Err(VerifyError::Replayed)).");
 
-    let is_valid = verify(&token, &user_solution, secret)
-        .expect("Token was invalid (could not be decoded or secret mismatch)");
-
-    if is_valid {
-        println!("✅ Success: Captcha verified successfully!");
-    } else {
-        println!("❌ Failure: Captcha verification failed!");
-    }
-
-    // 4. Simulate user providing an incorrect solution
-    let wrong_solution = "wrong123";
-    println!("\nUser provides wrong solution: {}", wrong_solution);
-
-    let is_valid_wrong = verify(&token, wrong_solution, secret).unwrap_or(false);
-
-    if is_valid_wrong {
-        println!("✅ Success: Captcha verified successfully!");
-    } else {
-        println!("❌ Failure: Captcha verification failed (expected)!");
-    }
-
-    // 5. Simulate verification with a different secret (should fail to decode)
-    println!("\nVerifying with wrong secret...");
-    let result_wrong_secret = verify(&token, &user_solution, "wrong-secret");
-
-    match result_wrong_secret {
-        Some(_) => println!("❌ Error: Should not have successfully decoded with wrong secret!"),
-        None => println!("✅ Success: Failed to decode as expected due to secret mismatch."),
-    }
+    Ok(())
 }
