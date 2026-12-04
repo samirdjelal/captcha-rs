@@ -1,9 +1,10 @@
 # captcha-rs
 
-> Modern, fast, modular, zero-`unsafe` Rust CAPTCHA engine: visual text & math CAPTCHAs, lazy zero-raster SVG, PCM WAV audio, pure-Rust replay-protected stateless tokens, ALTCHA Proof-of-Work, and interactive slider/rotate puzzles.
+> Modern, fast, modular, zero-`unsafe` Rust CAPTCHA engine: visual text & math CAPTCHAs, lazy zero-raster SVG, PCM WAV audio, pure-Rust replay-protected stateless tokens, KDF Proof-of-Work v2 (`PBKDF2`, `SHA`, `Argon2id`, `Scrypt`), and interactive slider/rotate puzzles.
 
 ## For AI Coding Agents
 
+- [Agent Skill (`SKILL.md`)](skills/captcha-rs/SKILL.md): Installable multi-agent skill (`agy`, Claude Code, Cursor, Codex, `npx skills`) with feature selection, macro recipes, WebCrypto PoW v2 solver, and security rules.
 - [AI Quick Reference](docs/ai-reference.md): Dense single-file API contract, exact signatures, Cargo feature gates, canonical patterns, and anti-patterns. Read this first when generating code using `captcha-rs`.
 
 ## Core Guides
@@ -13,8 +14,8 @@
 - [Text, Math, SVG & Audio](docs/text-and-media.md): `TextEngine`, presets, challenge modes, lazy `OnceLock` `TextChallenge`, raster codecs, pure-Rust SVG, and WAV audio.
 - [Filters, Theming & Fonts](docs/filters-theming-fonts.md): `Theme`, `Palette`, `Color::from_hex`, `FontPool`, per-character transforms, built-in and custom `Filter`s.
 - [Stateless Verification & Replay Stores](docs/stateless-verification.md): `CaptchaService`, `HmacTokenCodec`, `JwtTokenCodec`, `TokenCodec`, sync `ReplayStore`, and `AsyncReplayStore`.
-- [Proof-of-Work & Interactive Puzzles](docs/pow-and-puzzles.md): `PowEngine` (unified + ALTCHA widget), `SliderEngine`, `RotateEngine`, and progressive escalation.
-- [Declarative Macros](docs/macros.md): Full syntax for `captcha!`, `text_engine!`, `palette!`, `filters!`, and `font_pool!`.
-- [Web Framework & Client Recipes](docs/web-integration.md): End-to-end Axum, Actix-web, Redis `AsyncReplayStore`, and vanilla HTML/JS client integrations.
+- [Proof-of-Work & Interactive Puzzles](docs/pow-and-puzzles.md): `KdfPowEngine` (PoW v2 with 0-KDF deterministic verify), legacy `PowEngine`, `SliderEngine`, `RotateEngine`, and progressive escalation.
+- [Declarative Macros](docs/macros.md): Full syntax for all 9 macros: `captcha_service!`, `text_engine!`, `captcha!`, `pow_engine!`, `slider_engine!`, `rotate_engine!`, `palette!`, `filters!`, and `font_pool!`.
+- [Web Framework & Client Recipes](docs/web-integration.md): End-to-end Axum, Actix-web, Redis `AsyncReplayStore`, and vanilla HTML/JS + WebCrypto PoW v2 integrations.
 - [Architecture, Custom Engines & Security](docs/architecture-and-security.md): Implementing custom `Engine`s, cryptographic design, DoS clamping bounds, and performance tuning.
 - [Migration Guide (v0.5 to v1)](docs/migration.md): Breaking changes and before/after upgrade snippets.

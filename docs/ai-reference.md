@@ -13,13 +13,15 @@ Default features: `default = ["text", "jpeg", "svg", "token"]` (100% pure Rust, 
 | `text` *(default)* | `rand`, `base64`, `image`, `imageproc`, `ab_glyph` | `TextEngine`, `TextEngineBuilder`, `TextChallenge`, `Difficulty`, `ChallengeMode`, `Theme`, `Palette`, `Color`, `FontPool`, `Filter`s, macros |
 | `jpeg` *(default)* | `image/jpeg` | `ImageFormat::Jpeg { quality }`, `to_jpeg_bytes`, `to_jpeg_data_uri` |
 | `svg` *(default)* | `text` | `TextChallenge::to_svg`, `to_svg_data_uri` (zero rasterization) |
-| `token` *(default)* | `rand`, `base64`, `sha2`, `hmac`, `subtle` | `CaptchaService`, `HmacTokenCodec`, `TokenCodec`, `IssuedChallenge` |
+| `token` *(default)* | `rand`, `base64`, `sha2`, `hmac`, `subtle` | `CaptchaService`, `captcha_service!`, `HmacTokenCodec`, `TokenCodec`, `IssuedChallenge` |
 | `png` | `image/png` | `ImageFormat::Png`, `to_png_bytes`, `to_png_data_uri` |
 | `webp` | `image/webp` | `ImageFormat::Webp`, `to_webp_bytes`, `to_webp_data_uri` |
 | `audio` | `text` | `TextChallenge::to_wav`, `to_audio_data_uri` (zero rasterization) |
 | `jwt` | `token`, `jsonwebtoken`, `serde` | `JwtTokenCodec` (pulls in `ring` -> requires C compiler on native targets; avoid on `wasm32`) |
-| `pow` | `token`, `serde`, `serde_json` | `PowEngine`, `PowChallenge`, `AltchaChallenge`, `AltchaSolution` (zero graphics crates when `default-features = false`) |
-| `puzzle` | `rand`, `base64`, `image`, `token` | `SliderEngine`, `SliderChallenge`, `RotateEngine`, `RotateChallenge` |
+| `pow` | `token`, `serde`, `serde_json` | `KdfPowEngine` (`PBKDF2/SHA-*`, `SHA-*`, `pow_engine!`, 0-KDF verify) + legacy `PowEngine` (zero graphics crates when `default-features = false`) |
+| `pow-argon2` | `pow`, `argon2` | Pure-Rust `KdfAlgorithm::Argon2id` support (WASM-ready) |
+| `pow-scrypt` | `pow`, `scrypt` | Pure-Rust `KdfAlgorithm::Scrypt` support (WASM-ready) |
+| `puzzle` | `rand`, `base64`, `image`, `token` | `SliderEngine`, `SliderChallenge`, `RotateEngine`, `RotateChallenge`, `slider_engine!`, `rotate_engine!` |
 | `serde` | `dep:serde` | `Serialize`/`Deserialize` on `ImageFormat`, `Difficulty`, `ChallengeMode`, `Color`, `GlyphTransform` |
 | `full` | all above | Everything |
 
@@ -41,6 +43,9 @@ use captcha_rs::prelude::*;
 
 CaptchaService::new(engine: E, secret: impl Into<SecretKey>) -> CaptchaService<E, HmacTokenCodec>
 CaptchaService::with_codec(engine: E, secret: impl Into<SecretKey>, codec: C) -> CaptchaService<E, C>
+
+// Or declaratively:
+captcha_service! { engine: ..., secret: "...", ttl_secs: 300, consume_on_attempt: false, replay_capacity: 100_000 }
 
 // Builder methods (all #[must_use], Clone + Send + Sync):
 .ttl(Duration)                                    // default: 300s
@@ -110,20 +115,39 @@ TextEngine::preset(Difficulty) -> TextEngineBuilder
 
 `ImageFormat`: `ImageFormat::Jpeg { quality: u8 }` (or `ImageFormat::jpeg(80)`, `ImageFormat::jpeg_default()`), `ImageFormat::Png`, `ImageFormat::Webp`.
 
-### Proof-of-Work Engine (`feature = "pow"`)
+### KDF Proof-of-Work v2 (`feature = "pow"`, opt-in `pow-argon2` / `pow-scrypt`)
+
+```rust,ignore
+KdfAlgorithm::{Pbkdf2Sha256, Pbkdf2Sha384, Pbkdf2Sha512, Sha256, Sha384, Sha512, Argon2id, Scrypt}
+CounterMode::{Uint32, String}
+EffortMode::{Deterministic { min_counter, max_counter, key_prefix_bytes }, Probabilistic { key_prefix }}
+
+KdfPowEngine::default() // Deterministic PBKDF2/SHA-256 (cost=5_000, max_counter=500, key_length=32, key_prefix_bytes=16 -> 0-KDF verify)
+KdfPowEngine::deterministic(alg, cost, max_counter)
+KdfPowEngine::probabilistic(alg, cost, key_prefix)
+KdfPowEngine::builder().algorithm(..).cost(..).memory_cost(..).parallelism(..).key_length(..).key_prefix_bytes(..).max_counter(..).deterministic_range(..).probabilistic(..).counter_mode(..).hmac_algorithm(..).build()
+// Macro: pow_engine!(Pbkdf2Sha256, cost: 5_000, max_counter: 500) | pow_engine!(Probabilistic, prefix: "00", cost: 5_000)
+
+// Unified CaptchaService (DOMAIN = "pow-v2"): Engine::Response<'a> = &'a KdfSolution
+KdfChallenge::solve() -> Option<KdfSolution>
+KdfChallenge::into_payload(KdfSolution) -> KdfPayload
+
+// Self-signed JSON wire format (plus WASM-safe *_at variants):
+engine.issue_signed(&secret, ttl) -> Result<KdfChallenge, CaptchaError>
+engine.issue_signed_at(&secret, now_unix, ttl) -> Result<KdfChallenge, CaptchaError>
+KdfPayload::from_base64(&str) -> Result<Self, VerifyError>
+KdfPayload::to_base64(&self) -> Result<String, CaptchaError>
+KdfPowEngine::verify_base64(&secret, encoded, leeway, Option<&dyn ReplayStore>) -> Result<(), VerifyError>
+KdfPowEngine::verify_base64_at(&secret, encoded, leeway, now_unix, Option<&dyn ReplayStore>) -> Result<(), VerifyError>
+KdfPowEngine::verify_base64_async(&secret, encoded, leeway, &async_store).await -> Result<(), VerifyError>
+```
+
+### Legacy Proof-of-Work v1 (`feature = "pow"`)
 
 ```rust,ignore
 PowEngine::new(max_number: u64).with_algorithm(PowAlgorithm::Sha256 | Sha384 | Sha512) // clamped 10..=10_000_000; Default = 50_000
 // Unified mode: Engine::Response<'a> = u64 (nonce); PowChallenge::solve() -> Option<u64>
-// ALTCHA drop-in mode (plus timestamp-explicit `*_at` variants for WASM):
-engine.issue_altcha(&secret, ttl) -> Result<AltchaChallenge, CaptchaError>
-AltchaChallenge::solve() -> Option<AltchaSolution>
-AltchaSolution::from_base64(&str) -> Result<Self, VerifyError>
-AltchaSolution::to_base64(&self) -> Result<String, CaptchaError>
-PowEngine::verify_altcha(&secret, &solution, leeway, Option<&dyn ReplayStore>) -> Result<(), VerifyError>
-PowEngine::verify_altcha_base64(&secret, encoded, leeway, Option<&dyn ReplayStore>) -> Result<(), VerifyError>
-PowEngine::verify_altcha_base64_async(&secret, encoded, leeway, &async_store).await -> Result<(), VerifyError>
-PowEngine::verify_fields_hash(&[&str], expected_hex, PowAlgorithm) -> Result<(), VerifyError>
+// Standalone v1 wire mode (plus *_at): issue_altcha, verify_altcha, verify_altcha_base64, verify_altcha_base64_async, verify_fields_hash
 ```
 
 ### Interactive Puzzles (`feature = "puzzle"`)
@@ -131,28 +155,28 @@ PowEngine::verify_fields_hash(&[&str], expected_hex, PowAlgorithm) -> Result<(),
 ```rust,ignore
 // SliderEngine (Engine::Response<'a> = i32 submitted_x; encrypted sealed target; randomized jigsaw edges):
 SliderEngine::builder().size(300, 150).piece_size(44).tolerance(6).decoys(1).backgrounds(pool).dark_mode(true).build()
-// SliderChallenge: .background(), .piece(), .y(), .expected_x() [SERVER ONLY!], .tolerance(),
-//                  .background_bytes(fmt), .background_data_uri(fmt), .piece_bytes(fmt), .piece_data_uri(fmt)
+// Or macro: slider_engine!(size: (300, 150), tolerance: 6, decoys: 1, dark_mode: true)
 
 // RotateEngine (Engine::Response<'a> = i32 submitted_angle_deg; encrypted sealed target; 360-deg wraparound aware):
 RotateEngine::builder().size(180).tolerance_deg(12).images(pool).dark_mode(true).build()
-// RotateChallenge: .image(), .expected_angle_deg() [SERVER ONLY!], .tolerance_deg(),
-//                  .to_bytes(fmt), .to_data_uri(fmt)
+// Or macro: rotate_engine!(size: 180, tolerance_deg: 12, dark_mode: true)
 ```
 
 ---
 
 ## 3. Canonical Minimal Patterns
 
-### Pattern A: Production Text/SVG Service (Sync or Async)
+### Pattern A: Production Text/SVG Service via `captcha_service!`
 
 ```rust
 use captcha_rs::prelude::*;
-use std::time::Duration;
 
-let service = CaptchaService::new(TextEngine::medium(), SecretKey::new("32-byte-secret-from-env"))
-    .ttl(Duration::from_secs(300))
-    .replay_store(InMemoryReplayStore::new(100_000));
+let service = captcha_service! {
+    engine: text_engine!(Medium, dark_mode: true),
+    secret: "32-byte-secret-from-env",
+    ttl_secs: 300,
+    replay_capacity: 100_000,
+};
 
 // Issue (never send `issued.challenge.answer()` to client!)
 let issued = service.issue().unwrap();
@@ -165,7 +189,7 @@ let answer = issued.challenge.answer().to_owned();
 service.verify(token, &answer).unwrap();
 ```
 
-### Pattern B: Declarative Macros (`feature = "text"`)
+### Pattern B: Declarative Palette, Text & Filter Macros (`feature = "text"`)
 
 ```rust
 use captcha_rs::prelude::*;
@@ -181,34 +205,40 @@ let engine = text_engine! {
     preset: Hard,
     size: (220, 75),
     palette: CUSTOM,
-    mode: ChallengeMode::Math,
+    mode: Math,
     filters: [GhostGrid::new(14), Elastic::default()],
 };
 let challenge = engine.generate();
 assert!(challenge.prompt().ends_with("=?"));
 ```
 
-### Pattern C: Slider & Rotate Puzzles via `CaptchaService` (`feature = "puzzle"`)
+### Pattern C: KDF PoW v2 & Slider Puzzles via `captcha_service!`
 
 ```rust
-#[cfg(all(feature = "puzzle", feature = "png"))]
+#[cfg(all(feature = "pow", feature = "puzzle", feature = "png"))]
 {
     use captcha_rs::prelude::*;
 
-    let secret = SecretKey::new("server-secret");
-    let store = InMemoryReplayStore::new(50_000);
-    let svc = CaptchaService::new(
-        SliderEngine::builder().size(300, 150).tolerance(6).dark_mode(true).build(),
-        secret,
-    )
-    .replay_store(store);
+    let pow_svc = captcha_service! {
+        engine: pow_engine!(Pbkdf2Sha256, cost: 200, max_counter: 20),
+        secret: "server-secret",
+        replay_capacity: 50_000,
+    };
+    let pow = pow_svc.issue().unwrap();
+    let sol = pow.challenge.solve().unwrap();
+    pow_svc.verify(pow.token(), &sol).unwrap();
 
-    let issued = svc.issue().unwrap();
+    let slider_svc = captcha_service! {
+        engine: slider_engine!(size: (300, 150), tolerance: 6, dark_mode: true),
+        secret: "server-secret",
+        consume_on_attempt: true,
+        replay_capacity: 50_000,
+    };
+    let issued = slider_svc.issue().unwrap();
     let _bg = issued.challenge.background_data_uri(ImageFormat::Png).unwrap();
     let _piece = issued.challenge.piece_data_uri(ImageFormat::Png).unwrap();
-    let _y = issued.challenge.y();
     let target_x = issued.challenge.expected_x() as i32; // never send to client!
-    svc.verify(issued.token(), target_x).unwrap();
+    slider_svc.verify(issued.token(), target_x).unwrap();
 }
 ```
 

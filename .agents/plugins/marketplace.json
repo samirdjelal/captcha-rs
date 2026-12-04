@@ -1,0 +1,22 @@
+{
+  "name": "captcha-rs",
+  "interface": {
+    "displayName": "captcha-rs"
+  },
+  "plugins": [
+    {
+      "name": "captcha-rs",
+      "version": "1.1.0",
+      "description": "Agent skill for integrating captcha-rs in Rust projects: visual text & math CAPTCHAs, zero-raster SVG, WAV audio, KDF Proof-of-Work v2, interactive puzzles, and replay-protected stateless verification.",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "name": "captcha-rs",
+  "version": "1.1.0",
+  "description": "Agent skill for integrating captcha-rs in Rust projects: visual text & math CAPTCHAs, zero-raster SVG, WAV audio, KDF Proof-of-Work v2, interactive puzzles, and replay-protected stateless verification.",
+  "author": {
+    "name": "Samir Djelal"
+  },
+  "skills": "./skills",
+  "repository": "https://github.com/samirdjelal/captcha-rs",
+  "license": "MIT",
+  "keywords": [
+    "rust",
+    "captcha",
+    "captcha-rs",
+    "security",
+    "pow",
+    "svg",
+    "audio",
+    "axum",
+    "actix-web",
+    "wasm",
+    "skills"
+  ]
+}

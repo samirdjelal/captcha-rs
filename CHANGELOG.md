@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v1.1.0 (2026-12-04)
+
+Native KDF Proof-of-Work v2 (`PBKDF2`, `SHA`, opt-in `Argon2id`/`Scrypt`), expanded declarative macros, AI agent skill/plugin packaging, and a streamlined macro-first README.
+
+### Added
+
+- **Native KDF Proof-of-Work v2 (`feature = "pow"`)**:
+  - Added clean-room pure-Rust [`KdfPowEngine`], [`KdfPowBuilder`], [`KdfAlgorithm`], [`EffortMode`], [`CounterMode`], [`KdfParameters`], [`KdfChallenge`], [`KdfSolution`], [`KdfPayload`], and [`KdfPowSecret`] under `captcha_rs::pow`.
+  - Built-in zero-extra-dependency `PBKDF2/SHA-256`, `PBKDF2/SHA-384`, `PBKDF2/SHA-512`, and iterative `SHA-256`, `SHA-384`, `SHA-512` implementations on top of `hmac` + `sha2`.
+  - Added opt-in pure-Rust, WASM-ready memory-hard KDF Cargo features: `pow-argon2` (`KdfAlgorithm::Argon2id`) and `pow-scrypt` (`KdfAlgorithm::Scrypt`), both included in `full`.
+  - Supports both **Deterministic mode** (default: 1 KDF at issue + `keySignature` HMAC = **0-KDF constant-time server verification**) and **Probabilistic mode** (0 KDF at issue + 1 KDF at verify).
+  - Full integration with unified `CaptchaService` (`Engine::DOMAIN = "pow-v2"`) AND standalone self-signed canonical-JSON wire-format APIs (`issue_signed*`, `verify_payload*`, `verify_base64*`, `verify_base64*_async`) with strict DoS parameter clamping and WASM-safe explicit clock (`*_at`) variants.
+- **Expanded Declarative Macros (`src/macros.rs`, re-exported in `prelude::*`)**:
+  - Added `captcha_service!` (`feature = "token"`) for one-block `CaptchaService` configuration (`ttl_secs`, `leeway_secs`, `consume_on_attempt`, `fallback_secret`/`fallback_secrets`, `replay_capacity`/`replay_store`/`shared_replay_store`, optional `codec`).
+  - Added `pow_engine!` (`feature = "pow"`), `slider_engine!` (`feature = "puzzle"`), and `rotate_engine!` (`feature = "puzzle"`).
+  - Added `mode: Math | Numeric | Alphanumeric` and `theme: Light | Dark` shorthands to `text_engine!` and `captcha!`.
+- **AI Agent Skill & Multi-Agent Plugin Manifests**:
+  - Added `skills/captcha-rs/SKILL.md` alongside plugin & marketplace manifests (`plugin.json`, `.agents/plugins/marketplace.json`, `.claude-plugin/{plugin,marketplace}.json`, `.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json`) supporting Antigravity (`agy plugin install`), Claude Code (`/plugin marketplace add` & `/plugin install`), Vercel `npx skills add`, Cursor, and OpenAI Codex.
+- **Zero-Dependency Browser WebCrypto Solver Recipe**: Added a drop-in vanilla JS WebCrypto KDF PoW v2 solver and Axum endpoint recipe to `docs/web-integration.md`.
+
+### Changed
+
+- **Streamlined `README.md` & Guides**: Reorganized Quick Start around 5-line copy-paste macro snippets, added a Rust CAPTCHA crate comparison table highlighting `captcha-rs`'s strengths, and updated `docs/macros.md`, `docs/getting-started.md`, `docs/pow-and-puzzles.md`, `docs/architecture-and-security.md`, `docs/ai-reference.md`, `llms.txt`, and examples.
+
 ## v1.0.1 (2026-12-04)
 
 Security hardening, WASM-safe explicit clock APIs, replay-store resilience, and multi-algorithm PoW / puzzle / SVG / audio upgrades.

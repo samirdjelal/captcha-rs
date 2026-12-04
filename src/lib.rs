@@ -6,31 +6,37 @@
 //! Modern, fast, zero-`unsafe` CAPTCHA engine for Rust.
 //!
 //! `captcha-rs` provides a clean, unified architecture across visual text & math CAPTCHAs,
-//! pure-Rust vector SVG, PCM WAV audio, ALTCHA-compatible Proof-of-Work, and interactive
-//! slider/rotate puzzles — all backed by a single domain-separated, replay-protected
-//! [`CaptchaService`].
+//! pure-Rust vector SVG, PCM WAV audio, KDF Proof-of-Work v2 (`PBKDF2`, `SHA`, `Argon2id`,
+//! `Scrypt`), and interactive slider/rotate puzzles — all backed by a single domain-separated,
+//! replay-protected [`CaptchaService`] and declarative macros (`captcha_service!`, `text_engine!`,
+//! `captcha!`, `pow_engine!`, `slider_engine!`, `rotate_engine!`).
 //!
 //! # Quick Start
 //! ```rust
-//! use captcha_rs::prelude::*;
-//! use std::time::Duration;
+//! #[cfg(all(feature = "text", feature = "jpeg", feature = "svg", feature = "token"))]
+//! {
+//!     use captcha_rs::prelude::*;
 //!
-//! // 1. Create a reusable, thread-safe service (share via Axum State / Actix Data)
-//! let service = CaptchaService::new(TextEngine::medium(), SecretKey::new("server-secret"))
-//!     .ttl(Duration::from_secs(300))
-//!     .replay_store(InMemoryReplayStore::new(100_000));
+//!     // 1. Create a reusable, thread-safe service in one declarative block
+//!     let service = captcha_service! {
+//!         engine: text_engine!(Medium, dark_mode: true),
+//!         secret: "server-secret",
+//!         ttl_secs: 300,
+//!         replay_capacity: 100_000,
+//!     };
 //!
-//! // 2. Issue a lazy challenge + pure-Rust HMAC-SHA256 token
-//! let issued = service.issue().expect("issue challenge");
-//! let svg = issued.challenge.to_svg();                          // zero pixel rasterization
-//! let jpeg = issued.challenge.to_jpeg_data_uri(80).unwrap();    // lazily rasterized & cached
-//! assert!(svg.starts_with("<svg "));
-//! assert!(jpeg.starts_with("data:image/jpeg;base64,"));
+//!     // 2. Issue a lazy challenge + pure-Rust HMAC-SHA256 token
+//!     let issued = service.issue().expect("issue challenge");
+//!     let svg = issued.challenge.to_svg();                          // zero pixel rasterization
+//!     let jpeg = issued.challenge.to_jpeg_data_uri(80).unwrap();    // lazily rasterized & cached
+//!     assert!(svg.starts_with("<svg "));
+//!     assert!(jpeg.starts_with("data:image/jpeg;base64,"));
 //!
-//! // 3. Verify once (subsequent attempts return Err(VerifyError::Replayed))
-//! let answer = issued.challenge.answer().to_owned();
-//! assert!(service.verify(issued.token(), &answer).is_ok());
-//! assert_eq!(service.verify(issued.token(), &answer), Err(VerifyError::Replayed));
+//!     // 3. Verify once (subsequent attempts return Err(VerifyError::Replayed))
+//!     let answer = issued.challenge.answer().to_owned();
+//!     assert!(service.verify(issued.token(), &answer).is_ok());
+//!     assert_eq!(service.verify(issued.token(), &answer), Err(VerifyError::Replayed));
+//! }
 //! ```
 
 pub mod core;
@@ -82,7 +88,11 @@ pub use text::{
 pub use text::{AudioVoice, FormantVoice};
 
 #[cfg(feature = "pow")]
-pub use pow::{AltchaChallenge, AltchaSolution, PowAlgorithm, PowChallenge, PowEngine, PowSecret};
+pub use pow::{
+    AltchaChallenge, AltchaSolution, CounterMode, EffortMode, KdfAlgorithm, KdfChallenge,
+    KdfParameters, KdfPayload, KdfPowBuilder, KdfPowEngine, KdfPowSecret, KdfSolution,
+    PowAlgorithm, PowChallenge, PowEngine, PowSecret,
+};
 
 #[cfg(feature = "puzzle")]
 pub use puzzle::{

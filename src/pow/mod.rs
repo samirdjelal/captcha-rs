@@ -1,11 +1,20 @@
-//! Invisible Proof-of-Work engine with unified [`Engine`] integration and
-//! ALTCHA wire-format compatibility (`SHA-256`, `SHA-384`, `SHA-512`).
+//! Invisible Proof-of-Work engine with unified [`Engine`] integration, KDF Proof-of-Work v2
+//! ([`KdfPowEngine`]), and legacy SHA Proof-of-Work ([`PowEngine`]).
 //!
 //! Can be used in two modes:
-//! 1. **Unified [`crate::token::CaptchaService`]**: `CaptchaService::new(PowEngine::new(50_000), secret)`
-//!    issues `(PowChallenge, token)` and verifies `service.verify(token, nonce)` with replay protection.
-//! 2. **ALTCHA drop-in widget**: [`PowEngine::issue_altcha`] / [`PowEngine::verify_altcha_base64`]
-//!    (and timestamp-explicit `*_at` variants for WASM) interoperate directly with `<altcha-widget>`.
+//! 1. **Unified [`crate::token::CaptchaService`]**: `CaptchaService::new(KdfPowEngine::default(), secret)`
+//!    issues `(KdfChallenge, token)` and verifies `service.verify(token, &solution)` with replay protection.
+//! 2. **Self-signed wire format**: [`KdfPowEngine::issue_signed`] / [`KdfPowEngine::verify_base64`]
+//!    (and [`PowEngine::issue_altcha`] / [`PowEngine::verify_altcha_base64`] for legacy v1 widgets).
+
+pub mod kdf;
+pub mod v2;
+
+pub use kdf::{CounterMode, KdfAlgorithm};
+pub use v2::{
+    EffortMode, KdfChallenge, KdfParameters, KdfPayload, KdfPowBuilder, KdfPowEngine, KdfPowSecret,
+    KdfSolution,
+};
 
 use crate::core::Engine;
 use crate::core::replay::{AsyncReplayStore, ReplayStore, now_unix_secs};
@@ -592,7 +601,7 @@ fn parse_salt_expiry(salt: &str) -> Option<u64> {
     None
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -602,7 +611,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
     if !rem.is_empty() {
         return None;
@@ -617,7 +626,7 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 }
 
 #[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

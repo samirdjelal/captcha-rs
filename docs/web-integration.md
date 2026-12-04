@@ -132,12 +132,12 @@ async fn submit_form(
 }
 
 fn router(secret: String) -> Router {
-    let engine = TextEngine::preset(Difficulty::Medium)
-        .dark_mode(true)
-        .build();
     let state = AppState {
-        captcha: CaptchaService::new(engine, SecretKey::new(secret))
-            .ttl(Duration::from_secs(300)),
+        captcha: captcha_service!(
+            engine: text_engine!(Medium, dark_mode: true),
+            secret: secret,
+            ttl_secs: 300,
+        ),
         replay: InMemoryReplayStore::new(100_000),
     };
 
@@ -156,7 +156,6 @@ fn router(secret: String) -> Router {
 use actix_web::{App, HttpResponse, HttpServer, Responder, get, post, web};
 use captcha_rs::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 #[derive(Serialize)]
 struct CaptchaPayload {
@@ -200,9 +199,12 @@ async fn verify_captcha(
 
 async fn run() -> std::io::Result<()> {
     let secret = std::env::var("CAPTCHA_SECRET").expect("CAPTCHA_SECRET must be set");
-    let service = CaptchaService::new(TextEngine::medium(), SecretKey::new(secret))
-        .ttl(Duration::from_secs(300))
-        .replay_store(InMemoryReplayStore::new(100_000));
+    let service = captcha_service! {
+        engine: text_engine!(Medium),
+        secret: secret,
+        ttl_secs: 300,
+        replay_capacity: 100_000,
+    };
     let data = web::Data::new(service);
 
     HttpServer::new(move || {
@@ -219,7 +221,111 @@ async fn run() -> std::io::Result<()> {
 
 ---
 
-## 4. Frontend HTML/JS Client Snippets
+## 4. KDF Proof-of-Work v2 (Axum + Zero-Dep Vanilla JS WebCrypto Solver)
+
+For invisible bot defense without any third-party NPM dependencies, issue self-signed challenges via `KdfPowEngine::issue_signed` and solve them in ~50–150 ms using standard browser `crypto.subtle`:
+
+```rust,ignore
+use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}};
+use captcha_rs::prelude::*;
+use serde::Deserialize;
+use std::time::Duration;
+
+#[derive(Clone)]
+struct PowState {
+    engine: KdfPowEngine,
+    secret: SecretKey,
+    replay: InMemoryReplayStore,
+}
+
+#[derive(Deserialize)]
+struct SubmitForm {
+    pow: String, // Base64 JSON `{ challenge, solution }`
+}
+
+async fn get_pow(State(st): State<PowState>) -> Result<Json<KdfChallenge>, StatusCode> {
+    st.engine
+        .issue_signed(&st.secret, Duration::from_secs(120))
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn post_submit(
+    State(st): State<PowState>,
+    Json(form): Json<SubmitForm>,
+) -> Result<&'static str, StatusCode> {
+    KdfPowEngine::verify_base64_async(&st.secret, &form.pow, Duration::ZERO, &st.replay)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok("Verified!")
+}
+
+fn pow_router(secret: String) -> Router {
+    let state = PowState {
+        engine: pow_engine!(Pbkdf2Sha256, cost: 5_000, max_counter: 500),
+        secret: SecretKey::new(secret),
+        replay: InMemoryReplayStore::new(100_000),
+    };
+    Router::new()
+        .route("/pow", get(get_pow))
+        .route("/submit", post(post_submit))
+        .with_state(state)
+}
+```
+
+### Drop-In Vanilla JS WebCrypto Solver (PBKDF2 & Iterative SHA)
+
+```html
+<script type="module">
+  const hexToBytes = (h) => Uint8Array.from(h.match(/.{2}/g), (b) => parseInt(b, 16));
+  const bytesToHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+
+  async function deriveKey({ algorithm, salt, nonce, cost, keyLength }, counter) {
+    const saltBytes = hexToBytes(salt);
+    const nonceBytes = hexToBytes(nonce);
+    const pwd = new Uint8Array(nonceBytes.length + 4);
+    pwd.set(nonceBytes, 0);
+    new DataView(pwd.buffer).setUint32(nonceBytes.length, counter, false); // CounterMode::Uint32
+
+    if (algorithm.startsWith('PBKDF2/')) {
+      const hash = algorithm.slice(7); // "SHA-256" | "SHA-384" | "SHA-512"
+      const key = await crypto.subtle.importKey('raw', pwd, 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: saltBytes, iterations: cost, hash }, key, keyLength * 8);
+      return new Uint8Array(bits);
+    }
+
+    const first = new Uint8Array(saltBytes.length + pwd.length);
+    first.set(saltBytes, 0);
+    first.set(pwd, saltBytes.length);
+    let digest = new Uint8Array(await crypto.subtle.digest(algorithm, first));
+    for (let i = 1; i < cost; i++) {
+      digest = new Uint8Array(await crypto.subtle.digest(algorithm, digest));
+    }
+    return digest.slice(0, keyLength);
+  }
+
+  export async function solveKdfChallenge(challenge, maxCounter = 1_000_000) {
+    const targetPrefix = challenge.parameters.keyPrefix.toLowerCase();
+    const start = performance.now();
+    for (let counter = 0; counter <= maxCounter; counter++) {
+      const dk = await deriveKey(challenge.parameters, counter);
+      const dkHex = bytesToHex(dk);
+      if (dkHex.startsWith(targetPrefix)) {
+        const payload = {
+          challenge,
+          solution: { counter, derivedKey: dkHex, time: Math.round((performance.now() - start) * 10) / 10 },
+        };
+        return btoa(JSON.stringify(payload));
+      }
+    }
+    throw new Error('PoW solution not found within counter limit');
+  }
+</script>
+```
+
+---
+
+## 5. Frontend HTML/JS Client Snippets
 
 ### Visual + Accessible Audio Toggle
 
@@ -252,17 +358,6 @@ async fn run() -> std::io::Result<()> {
   document.getElementById('refresh').onclick = loadCaptcha;
   loadCaptcha();
 </script>
-```
-
-### Drop-in `<altcha-widget>` (Proof-of-Work)
-
-```html
-<script async defer src="https://cdn.jsdelivr.net/npm/altcha/dist/altcha.min.js" type="module"></script>
-<form method="POST" action="/submit">
-  <!-- Point challengeurl at your GET handler returning PowEngine::issue_altcha(...) JSON -->
-  <altcha-widget challengeurl="/altcha-challenge"></altcha-widget>
-  <button type="submit">Submit</button>
-</form>
 ```
 
 ### Slider Jigsaw Client Positioning

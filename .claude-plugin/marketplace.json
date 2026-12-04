@@ -1,0 +1,18 @@
+{
+  "name": "captcha-rs",
+  "owner": {
+    "name": "Samir Djelal"
+  },
+  "metadata": {
+    "description": "Agent skill for integrating captcha-rs in Rust projects: visual text & math CAPTCHAs, zero-raster SVG, WAV audio, KDF Proof-of-Work v2, interactive puzzles, and replay-protected stateless verification.",
+    "version": "1.1.0"
+  },
+  "plugins": [
+    {
+      "name": "captcha-rs",
+      "description": "Agent skill for integrating captcha-rs in Rust projects: visual text & math CAPTCHAs, zero-raster SVG, WAV audio, KDF Proof-of-Work v2, interactive puzzles, and replay-protected stateless verification.",
+      "version": "1.1.0",
+      "source": "./"
+    }
+  ]
+}

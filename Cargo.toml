@@ -1,6 +1,6 @@
 [package]
 name = "captcha-rs"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 authors = ["Samir Djelal <ssdjelal@gmail.com>"]
 readme = "README.md"
@@ -9,9 +9,15 @@ license = "MIT"
 documentation = "https://docs.rs/captcha-rs"
 keywords = ["captcha", "captcha-rs", "security", "pow", "svg"]
 categories = ["authentication", "graphics", "multimedia::images", "web-programming"]
-description = "Modern, fast, zero-unsafe CAPTCHA engine for Rust: visual text & math, SVG, WAV audio, replay-protected stateless tokens, ALTCHA Proof-of-Work, and interactive puzzles"
+description = "Modern, fast, zero-unsafe CAPTCHA engine for Rust: visual text & math, SVG, WAV audio, replay-protected stateless tokens, KDF Proof-of-Work v2, and interactive puzzles"
 exclude = [
     "images/*",
+    ".agents/*",
+    ".claude-plugin/*",
+    ".codex-plugin/*",
+    ".cursor-plugin/*",
+    "plugin.json",
+    "skills/*",
 ]
 
 [package.metadata.docs.rs]
@@ -31,6 +37,10 @@ ab_glyph = { version = "0.2.32", optional = true }
 sha2 = { version = "0.10.8", optional = true }
 hmac = { version = "0.12.1", optional = true }
 subtle = { version = "2.6.1", optional = true }
+
+# Optional memory-hard KDFs for PoW v2 (pure Rust, WASM-ready)
+argon2 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
+scrypt = { version = "0.11", default-features = false, optional = true }
 
 # Optional JWT wire format & JSON serialization
 jsonwebtoken = { version = "9.3.0", optional = true }
@@ -66,6 +76,8 @@ default = ["text", "jpeg", "svg", "token"]
 # Challenge engines
 text = ["dep:rand", "dep:base64", "dep:image", "dep:imageproc", "dep:ab_glyph"]
 pow = ["token", "dep:serde", "dep:serde_json"]
+pow-argon2 = ["pow", "dep:argon2"]
+pow-scrypt = ["pow", "dep:scrypt"]
 puzzle = ["dep:rand", "dep:base64", "dep:image", "token"]
 
 # Output codecs
@@ -93,6 +105,8 @@ full = [
     "token",
     "jwt",
     "pow",
+    "pow-argon2",
+    "pow-scrypt",
     "puzzle",
     "serde",
 ]

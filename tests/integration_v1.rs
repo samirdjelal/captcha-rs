@@ -836,3 +836,482 @@ fn custom_audio_voice_and_missing_letters_and_math_times() {
         "expected at least one multiplication math challenge"
     );
 }
+
+#[test]
+#[cfg(feature = "pow")]
+fn kdf_pow_v2_unified_service_all_algorithms_and_modes() {
+    let secret = SecretKey::new("kdf-v2-secret");
+    let store = InMemoryReplayStore::new(200);
+    let now = 1_850_000_000u64;
+
+    // 1. Deterministic mode across all core PBKDF2 and iterative SHA algorithms
+    for alg in [
+        KdfAlgorithm::Pbkdf2Sha256,
+        KdfAlgorithm::Pbkdf2Sha384,
+        KdfAlgorithm::Pbkdf2Sha512,
+        KdfAlgorithm::Sha256,
+        KdfAlgorithm::Sha384,
+        KdfAlgorithm::Sha512,
+    ] {
+        let engine = KdfPowEngine::builder()
+            .algorithm(alg)
+            .cost(50)
+            .deterministic_range(1, 15)
+            .key_prefix_bytes(16)
+            .build();
+        assert_eq!(engine.algorithm(), alg);
+
+        let svc = captcha_service!(
+            engine: engine,
+            secret: secret.clone(),
+            consume_on_attempt: false,
+            replay_store: store.clone(),
+        );
+        let issued = svc.issue_at(now, Duration::from_secs(60)).unwrap();
+        assert_eq!(issued.challenge.parameters.algorithm, alg.as_str());
+        assert_eq!(issued.challenge.parameters.key_prefix.len(), 32);
+
+        let mut sol = issued
+            .challenge
+            .solve()
+            .expect("deterministic solution exists");
+
+        // Tampered derived key rejected with WrongSolution
+        let orig_key = sol.derived_key.clone();
+        sol.derived_key = "00".repeat(32);
+        assert_eq!(
+            svc.verify_at(issued.token(), &sol, now + 5),
+            Err(VerifyError::WrongSolution)
+        );
+        sol.derived_key = orig_key;
+
+        // Valid solution verifies in 0 KDFs and burns replay token
+        assert_eq!(svc.verify_at(issued.token(), &sol, now + 5), Ok(()));
+        assert_eq!(
+            svc.verify_at(issued.token(), &sol, now + 5),
+            Err(VerifyError::Replayed)
+        );
+    }
+
+    // 2. Probabilistic mode (0-KDF issuance + 1-KDF verification)
+    let prob_engine = pow_engine!(Probabilistic, prefix: "0", cost: 40);
+    let prob_svc = captcha_service!(
+        engine: prob_engine,
+        secret: secret.clone(),
+        replay_store: store.clone(),
+    );
+    let prob_issued = prob_svc.issue_at(now, Duration::from_secs(60)).unwrap();
+    let mut prob_sol = prob_issued
+        .challenge
+        .solve()
+        .expect("probabilistic prefix '0' solves fast");
+    assert!(prob_sol.derived_key.starts_with('0'));
+
+    let mut wrong_prob = prob_sol.clone();
+    wrong_prob.counter = wrong_prob.counter.wrapping_add(1);
+    assert_eq!(
+        prob_svc.verify_at(prob_issued.token(), &wrong_prob, now + 1),
+        Err(VerifyError::WrongSolution)
+    );
+    wrong_prob.derived_key = "00".repeat(32);
+    assert_eq!(
+        prob_svc.verify_at(prob_issued.token(), &wrong_prob, now + 1),
+        Err(VerifyError::WrongSolution)
+    );
+
+    prob_sol.time = Some(1.5);
+    let async_store = InMemoryReplayStore::new(50);
+    assert_eq!(
+        block_on(prob_svc.verify_at_async(prob_issued.token(), &prob_sol, now + 1, &async_store)),
+        Ok(())
+    );
+    assert_eq!(
+        block_on(prob_svc.verify_at_async(prob_issued.token(), &prob_sol, now + 1, &async_store)),
+        Err(VerifyError::Replayed)
+    );
+
+    // 3. Key rotation & consume_on_attempt on KdfPowEngine
+    let old_key = SecretKey::new("old-pow-v2-key");
+    let new_key = SecretKey::new("new-pow-v2-key");
+    let old_svc = captcha_service!(
+        engine: pow_engine!(Pbkdf2Sha256, cost: 20, max_counter: 10),
+        secret: old_key.clone(),
+    );
+    let rotated_svc = captcha_service! {
+        engine: pow_engine!(Pbkdf2Sha256, cost: 20, max_counter: 10),
+        secret: new_key,
+        fallback_secret: old_key,
+        consume_on_attempt: true,
+        replay_capacity: 50,
+    };
+    let issued_rot = old_svc.issue_at(now, Duration::from_secs(60)).unwrap();
+    let mut bad_rot = issued_rot.challenge.solve().unwrap();
+    bad_rot.derived_key = "ff".repeat(32);
+    assert_eq!(
+        rotated_svc.verify_at(issued_rot.token(), &bad_rot, now + 2),
+        Err(VerifyError::WrongSolution)
+    );
+    // Single-attempt burn blocks even a later valid solution
+    let good_rot = issued_rot.challenge.solve().unwrap();
+    assert_eq!(
+        rotated_svc.verify_at(issued_rot.token(), &good_rot, now + 2),
+        Err(VerifyError::Replayed)
+    );
+}
+
+#[test]
+#[cfg(all(feature = "pow", feature = "text", feature = "puzzle"))]
+fn kdf_pow_v2_domain_isolation() {
+    let secret = SecretKey::new("shared-domain-secret");
+    let v2_svc = captcha_service!(
+        pow_engine!(Pbkdf2Sha256, cost: 20, max_counter: 10),
+        secret.clone()
+    );
+    let v1_svc = captcha_service!(PowEngine::new(50), secret.clone());
+    let text_svc = captcha_service!(text_engine!(Easy), secret.clone());
+    let slider_svc = captcha_service!(slider_engine!(), secret);
+
+    let v2_issued = v2_svc.issue().unwrap();
+    let v1_issued = v1_svc.issue().unwrap();
+
+    assert_eq!(
+        v1_svc.verify(v2_issued.token(), 0),
+        Err(VerifyError::DomainMismatch)
+    );
+    assert_eq!(
+        text_svc.verify(v2_issued.token(), "abc"),
+        Err(VerifyError::DomainMismatch)
+    );
+    assert_eq!(
+        slider_svc.verify(v2_issued.token(), 0),
+        Err(VerifyError::DomainMismatch)
+    );
+    let sol = v2_issued.challenge.solve().unwrap();
+    assert_eq!(
+        v2_svc.verify(v1_issued.token(), &sol),
+        Err(VerifyError::DomainMismatch)
+    );
+}
+
+#[test]
+#[cfg(feature = "pow")]
+fn kdf_pow_v2_signed_wire_format_tamper_expiry_and_counter_modes() {
+    use std::collections::BTreeMap;
+
+    let secret = SecretKey::new("standalone-pow-v2-secret");
+    let key_secret = SecretKey::new("explicit-key-sig-secret");
+    let store = InMemoryReplayStore::new(100);
+    let now = 1_900_000_000u64;
+
+    // Empty secret must fail cleanly on issue and verify
+    let empty = SecretKey::new("");
+    let engine = pow_engine!(Pbkdf2Sha256, cost: 30, max_counter: 10);
+    assert!(matches!(
+        engine.issue_signed_at(&empty, now, Duration::from_secs(60)),
+        Err(CaptchaError::InvalidParameter(_))
+    ));
+
+    let mut data = BTreeMap::new();
+    data.insert("10".to_owned(), serde_json::json!(true));
+    data.insert("2".to_owned(), serde_json::json!("two"));
+    data.insert("action".to_owned(), serde_json::json!("signup"));
+
+    let ch = engine
+        .issue_signed_with_options(
+            &secret,
+            Some(&key_secret),
+            now,
+            Duration::from_secs(60),
+            Some(data),
+        )
+        .unwrap();
+    assert!(ch.parameters.key_signature.is_some());
+    assert!(ch.signature.is_some());
+
+    let sol = ch.solve().expect("solution found");
+    let payload = ch.clone().into_payload(sol.clone());
+
+    assert_eq!(
+        KdfPowEngine::verify_payload_at(&empty, &payload, Duration::ZERO, now, None),
+        Err(VerifyError::InvalidSignature)
+    );
+
+    // Tampering with any parameter or canonical data invalidates outer HMAC
+    for tamper_fn in [
+        (|p: &mut KdfPayload| p.challenge.parameters.cost += 1) as fn(&mut KdfPayload),
+        |p| p.challenge.parameters.nonce.replace_range(0..2, "ff"),
+        |p| p.challenge.parameters.key_prefix = "00".to_owned(),
+        |p| p.challenge.parameters.key_signature = Some("aa".repeat(32)),
+        |p| p.challenge.parameters.expires_at = Some(1_999_999_999),
+        |p| {
+            if let Some(d) = p.challenge.parameters.data.as_mut() {
+                d.insert("action".to_owned(), serde_json::json!("admin"));
+            }
+        },
+    ] {
+        let mut tampered = payload.clone();
+        tamper_fn(&mut tampered);
+        assert_eq!(
+            KdfPowEngine::verify_payload_with_options(
+                &secret,
+                Some(&key_secret),
+                PowAlgorithm::Sha256,
+                CounterMode::Uint32,
+                &tampered,
+                Duration::ZERO,
+                now + 5,
+                None,
+            ),
+            Err(VerifyError::InvalidSignature)
+        );
+    }
+
+    // Wrong explicit key_secret triggers WrongSolution with no fallback
+    assert_eq!(
+        KdfPowEngine::verify_payload_with_options(
+            &secret,
+            Some(&SecretKey::new("wrong-key-secret")),
+            PowAlgorithm::Sha256,
+            CounterMode::Uint32,
+            &payload,
+            Duration::ZERO,
+            now + 5,
+            None,
+        ),
+        Err(VerifyError::WrongSolution)
+    );
+
+    // Exact expiry boundary (now == exp OK, now == exp + 1 Expired)
+    assert_eq!(
+        KdfPowEngine::verify_payload_with_options(
+            &secret,
+            Some(&key_secret),
+            PowAlgorithm::Sha256,
+            CounterMode::Uint32,
+            &payload,
+            Duration::ZERO,
+            now + 61,
+            Some(&store),
+        ),
+        Err(VerifyError::Expired)
+    );
+    assert_eq!(
+        KdfPowEngine::verify_payload_with_options(
+            &secret,
+            Some(&key_secret),
+            PowAlgorithm::Sha256,
+            CounterMode::Uint32,
+            &payload,
+            Duration::ZERO,
+            now + 60,
+            Some(&store),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        KdfPowEngine::verify_payload_with_options(
+            &secret,
+            Some(&key_secret),
+            PowAlgorithm::Sha256,
+            CounterMode::Uint32,
+            &payload,
+            Duration::ZERO,
+            now + 60,
+            Some(&store),
+        ),
+        Err(VerifyError::Replayed)
+    );
+
+    // Single-secret Base64 sync + async roundtrip & CounterMode::String
+    let single_ch = engine
+        .issue_signed_at(&secret, now, Duration::from_secs(60))
+        .unwrap();
+    let single_sol = single_ch.solve().unwrap();
+    let b64 = single_ch.into_payload(single_sol).to_base64().unwrap();
+    assert_eq!(
+        KdfPowEngine::verify_base64_at(&secret, &b64, Duration::ZERO, now + 10, Some(&store)),
+        Ok(())
+    );
+    assert_eq!(
+        KdfPowEngine::verify_base64_at(&secret, &b64, Duration::ZERO, now + 10, Some(&store)),
+        Err(VerifyError::Replayed)
+    );
+
+    let async_store = InMemoryReplayStore::new(50);
+    assert_eq!(
+        block_on(KdfPowEngine::verify_base64_at_async(
+            &secret,
+            &b64,
+            Duration::ZERO,
+            now + 10,
+            &async_store
+        )),
+        Ok(())
+    );
+    assert_eq!(
+        block_on(KdfPowEngine::verify_base64_at_async(
+            &secret,
+            &b64,
+            Duration::ZERO,
+            now + 10,
+            &async_store
+        )),
+        Err(VerifyError::Replayed)
+    );
+
+    // CounterMode::String probabilistic verification
+    let str_engine = pow_engine!(Sha256, cost: 20, prefix: "0", counter_mode: String);
+    let str_ch = str_engine
+        .issue_signed_at(&secret, now, Duration::from_secs(60))
+        .unwrap();
+    let str_sol = str_ch
+        .solve_with_options(0, 1, 5_000, CounterMode::String)
+        .expect("solve string counter mode");
+    let str_payload = str_ch.into_payload(str_sol);
+    assert_eq!(
+        KdfPowEngine::verify_payload_with_options(
+            &secret,
+            None,
+            PowAlgorithm::Sha256,
+            CounterMode::String,
+            &str_payload,
+            Duration::ZERO,
+            now + 5,
+            Some(&store),
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+#[cfg(feature = "pow-argon2")]
+fn kdf_pow_v2_argon2id_deterministic_probabilistic_and_clamped() {
+    let secret = SecretKey::new("argon2id-secret");
+    let store = InMemoryReplayStore::new(50);
+    let now = 1_900_000_000u64;
+
+    let engine = pow_engine!(Argon2id, cost: 1, memory_kib: 1024, parallelism: 1, max_counter: 5);
+    let ch = engine
+        .issue_signed_at(&secret, now, Duration::from_secs(120))
+        .unwrap();
+    assert_eq!(ch.parameters.algorithm, "ARGON2ID");
+    assert_eq!(ch.parameters.memory_cost, Some(1024));
+    let sol = ch.solve().unwrap();
+    let b64 = ch.into_payload(sol).to_base64().unwrap();
+    assert_eq!(
+        KdfPowEngine::verify_base64_at(&secret, &b64, Duration::ZERO, now, Some(&store)),
+        Ok(())
+    );
+
+    let clamped = pow_engine!(Argon2id, cost: 99, memory_kib: 999_999, parallelism: 16);
+    assert_eq!(clamped.cost(), 10);
+    assert_eq!(clamped.memory_cost(), Some(65_536));
+    assert_eq!(clamped.parallelism(), Some(4));
+
+    let prob = pow_engine!(Argon2id, cost: 1, memory_kib: 1024, prefix: "0");
+    let svc = captcha_service!(engine: prob, secret: secret, replay_store: store);
+    let issued = svc.issue_at(now, Duration::from_secs(60)).unwrap();
+    let p_sol = issued.challenge.solve().unwrap();
+    assert_eq!(svc.verify_at(issued.token(), &p_sol, now), Ok(()));
+}
+
+#[test]
+#[cfg(feature = "pow-scrypt")]
+fn kdf_pow_v2_scrypt_deterministic_and_power_of_two_clamping() {
+    let secret = SecretKey::new("scrypt-secret");
+    let store = InMemoryReplayStore::new(50);
+    let now = 1_900_000_000u64;
+
+    let engine = pow_engine!(Scrypt, cost: 1024, memory_cost: 1, parallelism: 1, max_counter: 5);
+    let ch = engine
+        .issue_signed_at(&secret, now, Duration::from_secs(120))
+        .unwrap();
+    assert_eq!(ch.parameters.algorithm, "SCRYPT");
+    assert_eq!(ch.parameters.cost, 1024);
+    let sol = ch.solve().unwrap();
+    let b64 = ch.into_payload(sol).to_base64().unwrap();
+    assert_eq!(
+        KdfPowEngine::verify_base64_at(&secret, &b64, Duration::ZERO, now, Some(&store)),
+        Ok(())
+    );
+
+    // Non-power-of-two rounds up and clamps safely
+    let clamped = pow_engine!(Scrypt, cost: 1500, memory_cost: 99, parallelism: 9);
+    assert_eq!(clamped.cost(), 2048);
+    assert_eq!(clamped.memory_cost(), Some(16));
+    assert_eq!(clamped.parallelism(), Some(4));
+
+    let maxed = pow_engine!(Scrypt, cost: 999_999);
+    assert_eq!(maxed.cost(), 65_536);
+}
+
+#[test]
+#[cfg(all(
+    feature = "text",
+    feature = "puzzle",
+    feature = "png",
+    feature = "token"
+))]
+fn expanded_declarative_macros_cover_services_text_shorthands_and_puzzles() {
+    let math = captcha!(Hard, mode: Math, theme: Dark, seed: 11);
+    assert!(math.prompt().ends_with("=?"));
+    assert!(math.is_dark());
+
+    let numeric = text_engine!(Easy, mode: Numeric, theme: Light, length: 6).generate();
+    assert_eq!(numeric.answer().len(), 6);
+    assert!(!numeric.is_dark());
+    assert!(numeric.answer().chars().all(|c| c.is_ascii_digit()));
+
+    let shared_store = std::sync::Arc::new(InMemoryReplayStore::new(50));
+    let svc = captcha_service! {
+        engine: text_engine!(Medium, text: "M4CR0"),
+        secret: "primary-secret",
+        ttl_secs: 60,
+        leeway_secs: 5,
+        consume_on_attempt: true,
+        fallback_secrets: ["old-a", "old-b"],
+        shared_replay_store: shared_store,
+    };
+    let issued = svc.issue().unwrap();
+    assert_eq!(svc.verify(issued.token(), "m4cr0"), Ok(()));
+    assert_eq!(
+        svc.verify(issued.token(), "m4cr0"),
+        Err(VerifyError::Replayed)
+    );
+
+    let slider_svc = captcha_service!(
+        engine: slider_engine!(size: (280, 140), tolerance: 6, decoys: 1, dark_mode: true, seed: 3),
+        secret: "slider-macro-secret",
+        consume_on_attempt: true,
+        replay_capacity: 50,
+    );
+    let s = slider_svc.issue().unwrap();
+    assert_eq!(s.challenge.background().width(), 280);
+    let tx = s.challenge.expected_x() as i32;
+    assert_eq!(slider_svc.verify(s.token(), tx), Ok(()));
+
+    let rotate_svc = captcha_service!(
+        engine: rotate_engine!(size: 160, tolerance_deg: 10, dark_mode: true, seed: 9),
+        secret: "rotate-macro-secret",
+        consume_on_attempt: true,
+        replay_capacity: 50,
+    );
+    let r = rotate_svc.issue().unwrap();
+    assert_eq!(r.challenge.image().width(), 160);
+    let deg = r.challenge.expected_angle_deg() as i32;
+    assert_eq!(rotate_svc.verify(r.token(), deg), Ok(()));
+
+    #[cfg(feature = "jwt")]
+    {
+        let jwt_svc = captcha_service! {
+            engine: text_engine!(Easy, text: "JWT01"),
+            secret: "jwt-macro-secret",
+            codec: JwtTokenCodec::new(),
+            ttl_secs: 60,
+            replay_capacity: 50,
+        };
+        let j = jwt_svc.issue().unwrap();
+        assert_eq!(j.token().split('.').count(), 3);
+        assert_eq!(jwt_svc.verify(j.token(), "JWT01"), Ok(()));
+    }
+}
