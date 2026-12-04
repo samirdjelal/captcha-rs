@@ -5,27 +5,66 @@ on:
     branches:
       - main
       - dev
+  pull_request:
+    branches:
+      - main
+      - dev
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test
+  check:
+    name: Format, Clippy & Docs
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v2
-      - name: Install
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          profile: minimal
-          override: true
-      # - name: Build
-      #   uses: actions-rs/cargo@v1
-      #   with:
-      #     command: build
-      #     args: --verbose
-      - name: Test
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: -- --nocapture
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
+  test:
+    name: Test & Feature Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check feature matrix
+        run: |
+          cargo check --no-default-features
+          cargo check --no-default-features --features pow
+          cargo check --no-default-features --features "text,jpeg"
+          cargo check --no-default-features --features "text,svg"
+          cargo check --no-default-features --features "text,audio"
+          cargo check --no-default-features --features "puzzle,png"
+          cargo check --no-default-features --features token
+          cargo check --no-default-features --features jwt
+
+      - name: Test (default features)
+        run: cargo test -- --nocapture
+
+      - name: Test (all features)
+        run: cargo test --all-features -- --nocapture
+
+      - name: Run examples
+        run: |
+          cargo run --example stateless
+          cargo run --example macros --features "audio"
+          cargo run --example pow_and_puzzles --features "pow,puzzle,png"
