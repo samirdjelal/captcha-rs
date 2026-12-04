@@ -10,6 +10,8 @@ pub use color::{Color, Palette, Theme};
 pub use config::{BASIC_CHAR, ChallengeMode, Difficulty, GlyphTransform, NUMERIC_CHAR};
 pub use filter::Filter;
 pub use font::FontPool;
+#[cfg(feature = "audio")]
+pub use render::audio::{AudioVoice, FormantVoice};
 
 use crate::core::Engine;
 use crate::core::format::{ImageFormat, encode_data_uri, encode_dynamic_image};
@@ -761,19 +763,36 @@ impl TextChallenge {
         )
     }
 
-    /// Synthesizes a 16 kHz mono 16-bit PCM WAV audio clip without triggering rasterization.
+    /// Synthesizes a 16 kHz mono 16-bit PCM WAV audio clip using the built-in [`FormantVoice`]
+    /// without triggering rasterization.
     #[cfg(feature = "audio")]
     pub fn to_wav(&self) -> Vec<u8> {
+        self.to_wav_with(&FormantVoice)
+    }
+
+    /// Synthesizes a WAV audio clip using a custom [`AudioVoice`] implementation (e.g.,
+    /// pre-recorded human voice snippets) without triggering rasterization.
+    #[cfg(feature = "audio")]
+    pub fn to_wav_with(&self, voice: &dyn AudioVoice) -> Vec<u8> {
         let mut rng = CaptchaRng::from_seed(Some(self.render_seed));
-        let spoken = self.prompt.replace(['=', '?'], "");
-        render::audio::synthesize_wav(&spoken, &mut rng)
+        let mut spoken = self.prompt.replace(['=', '?'], "");
+        if self.config.mode == ChallengeMode::Math {
+            spoken = spoken.replace('x', "×");
+        }
+        voice.synthesize(&spoken, &mut rng)
     }
 
     /// Encodes the WAV audio clip as a Base64 Data URI (`data:audio/wav;base64,...`).
     #[cfg(feature = "audio")]
     pub fn to_audio_data_uri(&self) -> String {
+        self.to_audio_data_uri_with(&FormantVoice)
+    }
+
+    /// Encodes the WAV audio clip synthesized by `voice` as a Base64 Data URI.
+    #[cfg(feature = "audio")]
+    pub fn to_audio_data_uri_with(&self, voice: &dyn AudioVoice) -> String {
         use base64::Engine as _;
-        let wav = self.to_wav();
+        let wav = self.to_wav_with(voice);
         format!(
             "data:audio/wav;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(wav)

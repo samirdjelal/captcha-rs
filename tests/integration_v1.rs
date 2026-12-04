@@ -431,3 +431,408 @@ fn slider_and_rotate_engines_through_unified_service() {
         Err(VerifyError::Replayed)
     );
 }
+
+#[test]
+#[cfg(all(feature = "puzzle", feature = "token"))]
+fn puzzle_tokens_encrypt_targets_and_handle_extreme_inputs() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let secret = SecretKey::new("puzzle-enc-secret");
+    let slider_svc = CaptchaService::new(
+        SliderEngine::builder()
+            .size(300, 150)
+            .tolerance(6)
+            .seed(7)
+            .build(),
+        secret.clone(),
+    );
+    let s1 = slider_svc.issue().unwrap();
+    let s2 = slider_svc.issue().unwrap();
+
+    // Two tokens for the same deterministic puzzle must have distinct ciphertexts
+    assert_ne!(s1.token(), s2.token());
+
+    // Base64-decoding the token body must NOT expose plaintext target_x || tolerance bytes
+    let body_b64 = s1.token().split('.').nth(1).unwrap();
+    let body = URL_SAFE_NO_PAD.decode(body_b64).unwrap();
+    let mut plaintext_8 = [0u8; 8];
+    plaintext_8[0..4].copy_from_slice(&(s1.challenge.expected_x() as i32).to_be_bytes());
+    plaintext_8[4..8].copy_from_slice(&s1.challenge.tolerance().to_be_bytes());
+    assert!(
+        !body.windows(8).any(|w| w == plaintext_8),
+        "slider token leaked plaintext target_x/tolerance bytes"
+    );
+
+    // Extreme i32 inputs must never overflow or panic
+    assert_eq!(
+        slider_svc.verify(s1.token(), i32::MIN),
+        Err(VerifyError::WrongSolution)
+    );
+    assert_eq!(
+        slider_svc.verify(s1.token(), i32::MAX),
+        Err(VerifyError::WrongSolution)
+    );
+    assert_eq!(
+        slider_svc.verify(s1.token(), s1.challenge.expected_x() as i32),
+        Ok(())
+    );
+
+    let rotate_svc = CaptchaService::new(
+        RotateEngine::builder()
+            .size(160)
+            .tolerance_deg(10)
+            .seed(11)
+            .build(),
+        secret,
+    );
+    let r1 = rotate_svc.issue().unwrap();
+    let r_body = URL_SAFE_NO_PAD
+        .decode(r1.token().split('.').nth(1).unwrap())
+        .unwrap();
+    let mut r_plain = [0u8; 8];
+    r_plain[0..4].copy_from_slice(&(r1.challenge.expected_angle_deg() as i32).to_be_bytes());
+    r_plain[4..8].copy_from_slice(&r1.challenge.tolerance_deg().to_be_bytes());
+    assert!(
+        !r_body.windows(8).any(|w| w == r_plain),
+        "rotate token leaked plaintext angle/tolerance bytes"
+    );
+    assert_eq!(
+        rotate_svc.verify(r1.token(), i32::MIN),
+        Err(VerifyError::WrongSolution)
+    );
+    assert_eq!(
+        rotate_svc.verify(r1.token(), i32::MAX),
+        Err(VerifyError::WrongSolution)
+    );
+    assert_eq!(
+        rotate_svc.verify(r1.token(), r1.challenge.expected_angle_deg() as i32),
+        Ok(())
+    );
+}
+
+#[test]
+#[cfg(all(feature = "puzzle", feature = "token"))]
+fn consume_on_attempt_blocks_brute_force_probing() {
+    let store = InMemoryReplayStore::new(100);
+    let svc = CaptchaService::new(
+        SliderEngine::builder()
+            .size(300, 150)
+            .tolerance(5)
+            .seed(1)
+            .build(),
+        "brute-force-secret",
+    )
+    .consume_on_attempt(true)
+    .replay_store(store.clone());
+
+    let issued = svc.issue().unwrap();
+    let target = issued.challenge.expected_x() as i32;
+
+    // Unauthenticated garbage must NOT pollute the replay store
+    assert_eq!(
+        svc.verify("v1.AAAA.BBBB", target),
+        Err(VerifyError::MalformedPayload)
+    );
+    assert_eq!(store.len(), 0);
+
+    // First wrong guess burns the token immediately
+    assert_eq!(
+        svc.verify(issued.token(), target + 50),
+        Err(VerifyError::WrongSolution)
+    );
+    assert_eq!(store.len(), 1);
+
+    // Subsequent attempt — even with the exact right answer — is rejected as Replayed
+    assert_eq!(
+        svc.verify(issued.token(), target),
+        Err(VerifyError::Replayed)
+    );
+
+    // Same behavior for async verification
+    let async_store = InMemoryReplayStore::new(100);
+    let issued2 = svc.issue().unwrap();
+    let target2 = issued2.challenge.expected_x() as i32;
+    assert_eq!(
+        block_on(svc.verify_async(issued2.token(), target2 + 50, &async_store)),
+        Err(VerifyError::WrongSolution)
+    );
+    assert_eq!(
+        block_on(svc.verify_async(issued2.token(), target2, &async_store)),
+        Err(VerifyError::Replayed)
+    );
+}
+
+#[test]
+#[cfg(all(feature = "text", feature = "token"))]
+fn replay_store_fails_closed_without_evicting_unexpired_tokens() {
+    // Minimum store capacity is 16
+    let store = InMemoryReplayStore::new(16);
+    let svc = CaptchaService::new(TextEngine::builder().text("TEST1").build(), "cap-secret")
+        .replay_store(store.clone());
+
+    let now = 1_700_000_000u64;
+    let ttl = Duration::from_secs(60);
+
+    // Fill all 16 slots with unexpired tokens
+    let mut tokens = Vec::new();
+    for _ in 0..16 {
+        let issued = svc.issue_at(now, ttl).unwrap();
+        assert_eq!(svc.verify_at(issued.token(), "TEST1", now), Ok(()));
+        tokens.push(issued.token);
+    }
+    assert_eq!(store.len(), 16);
+
+    // A 17th unexpired token must fail closed with ReplayStoreError (never evicting token[0])
+    let overflow = svc.issue_at(now, ttl).unwrap();
+    assert!(matches!(
+        svc.verify_at(overflow.token(), "TEST1", now),
+        Err(VerifyError::ReplayStoreError(_))
+    ));
+
+    // Original token[0] is STILL blocked as Replayed (cannot be un-burned by flooding!)
+    assert_eq!(
+        svc.verify_at(&tokens[0], "TEST1", now),
+        Err(VerifyError::Replayed)
+    );
+
+    // Once time advances past the first batch's expiry, expired entries purge automatically
+    let later = now + 61;
+    let fresh = svc.issue_at(later, ttl).unwrap();
+    assert_eq!(svc.verify_at(fresh.token(), "TEST1", later), Ok(()));
+    assert_eq!(store.len(), 1);
+}
+
+#[test]
+#[cfg(all(feature = "text", feature = "token"))]
+fn deterministic_clock_and_secret_key_rotation() {
+    let old_key = SecretKey::new("old-secret-v1");
+    let new_key = SecretKey::new("new-secret-v2");
+
+    let old_svc = CaptchaService::new(TextEngine::builder().text("ROT8A").build(), old_key.clone());
+    let now = 1_800_000_000u64;
+    let issued_old = old_svc.issue_at(now, Duration::from_secs(100)).unwrap();
+
+    // Rotated service signs with new_key and accepts old_key as fallback
+    let rotated_svc = CaptchaService::new(TextEngine::builder().text("ROT8A").build(), new_key)
+        .fallback_secret(old_key)
+        .leeway(Duration::from_secs(5))
+        .replay_store(InMemoryReplayStore::new(100));
+
+    // Exact expiry boundary & leeway checks without sleeping
+    assert_eq!(
+        rotated_svc.verify_at(issued_old.token(), "ROT8A", now + 106),
+        Err(VerifyError::Expired)
+    );
+    assert_eq!(
+        rotated_svc.verify_at(issued_old.token(), "ROT8A", now + 105),
+        Ok(())
+    );
+    assert_eq!(
+        rotated_svc.verify_at(issued_old.token(), "ROT8A", now + 105),
+        Err(VerifyError::Replayed)
+    );
+
+    // New tokens verify with primary key
+    let issued_new = rotated_svc.issue_at(now, Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        rotated_svc.verify_at(issued_new.token(), "ROT8A", now + 60),
+        Ok(())
+    );
+
+    // Unknown key still fails with InvalidSignature
+    let rogue_svc = CaptchaService::new(TextEngine::builder().text("ROT8A").build(), "rogue-key");
+    let rogue_token = rogue_svc.issue_at(now, Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        rotated_svc.verify_at(rogue_token.token(), "ROT8A", now),
+        Err(VerifyError::InvalidSignature)
+    );
+}
+
+#[test]
+#[cfg(all(feature = "text", feature = "jwt"))]
+fn jwt_codec_respects_deterministic_clock() {
+    let svc = CaptchaService::with_codec(
+        TextEngine::builder().text("JWT99").build(),
+        SecretKey::new("jwt-clock-secret"),
+        JwtTokenCodec::new(),
+    );
+    let now = 1_900_000_000u64;
+    let issued = svc.issue_at(now, Duration::from_secs(30)).unwrap();
+
+    assert_eq!(svc.verify_at(issued.token(), "JWT99", now + 30), Ok(()));
+    assert_eq!(
+        svc.verify_at(issued.token(), "JWT99", now + 31),
+        Err(VerifyError::Expired)
+    );
+}
+
+#[test]
+#[cfg(all(feature = "text", feature = "svg"))]
+fn hardened_svg_bakes_transforms_and_warps_grid() {
+    let c = TextEngine::preset(Difficulty::Hard)
+        .drop_shadow(true)
+        .seed(123)
+        .generate();
+    let svg = c.to_svg();
+
+    assert!(svg.starts_with("<svg "));
+    assert!(svg.ends_with("</svg>"));
+    // No plaintext transform attributes leaking per-character position/rotation/skew
+    assert!(
+        !svg.contains("transform="),
+        "SVG should bake affine/wave warps into path coordinates"
+    );
+    // Curved ghost grid uses quadratic Bézier commands
+    assert!(svg.contains('Q'));
+    // Raster cache still untouched
+    assert!(format!("{c:?}").contains("raster_cached: false"));
+}
+
+#[test]
+#[cfg(feature = "pow")]
+fn pow_sha384_sha512_wasm_clock_and_fields_hash() {
+    let secret = SecretKey::new("pow-multi-alg");
+    let store = InMemoryReplayStore::new(100);
+    let now = 1_750_000_000u64;
+
+    for alg in [
+        PowAlgorithm::Sha256,
+        PowAlgorithm::Sha384,
+        PowAlgorithm::Sha512,
+    ] {
+        let engine = PowEngine::new(300).with_algorithm(alg);
+        assert_eq!(engine.algorithm(), alg);
+
+        // Unified CaptchaService path
+        let svc = CaptchaService::new(engine, secret.clone()).replay_store(store.clone());
+        let issued = svc.issue_at(now, Duration::from_secs(60)).unwrap();
+        assert_eq!(issued.challenge.algorithm, alg.as_str());
+        let nonce = issued.challenge.solve().expect("solvable");
+        assert_eq!(svc.verify_at(issued.token(), nonce, now + 10), Ok(()));
+        assert_eq!(
+            svc.verify_at(issued.token(), nonce, now + 10),
+            Err(VerifyError::Replayed)
+        );
+
+        // ALTCHA wire format with explicit clock
+        let altcha = engine
+            .issue_altcha_at(&secret, now, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(altcha.algorithm, alg.as_str());
+        let b64 = altcha.solve().unwrap().to_base64().unwrap();
+        assert_eq!(
+            PowEngine::verify_altcha_base64_at(
+                &secret,
+                &b64,
+                Duration::ZERO,
+                now + 61,
+                Some(&store)
+            ),
+            Err(VerifyError::Expired)
+        );
+        assert_eq!(
+            PowEngine::verify_altcha_base64_at(
+                &secret,
+                &b64,
+                Duration::ZERO,
+                now + 30,
+                Some(&store)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            PowEngine::verify_altcha_base64_at(
+                &secret,
+                &b64,
+                Duration::ZERO,
+                now + 30,
+                Some(&store)
+            ),
+            Err(VerifyError::Replayed)
+        );
+    }
+
+    // verify_fields_hash (SHA-256("alice\nhello"))
+    let expected_sha256 = "03359cc35b46b68a9d67ada379419fa833abc903bd94ef863805ebf38418d8cf";
+    assert_eq!(
+        PowEngine::verify_fields_hash(&["alice", "hello"], expected_sha256, PowAlgorithm::Sha256),
+        Ok(())
+    );
+    assert_eq!(
+        PowEngine::verify_fields_hash(
+            &["alice", "tampered"],
+            expected_sha256,
+            PowAlgorithm::Sha256
+        ),
+        Err(VerifyError::WrongSolution)
+    );
+}
+
+#[test]
+#[cfg(all(feature = "puzzle", feature = "png"))]
+fn puzzle_decoys_and_image_pools() {
+    use image::{DynamicImage, Rgb, RgbImage};
+
+    let img1 = DynamicImage::ImageRgb8(RgbImage::from_pixel(120, 80, Rgb([40, 80, 120])));
+    let img2 = DynamicImage::ImageRgb8(RgbImage::from_pixel(120, 80, Rgb([120, 80, 40])));
+
+    let slider = SliderEngine::builder()
+        .size(280, 140)
+        .decoys(2)
+        .backgrounds(vec![img1.clone(), img2.clone()])
+        .seed(5)
+        .generate();
+    assert_eq!(slider.background().width(), 280);
+    assert_eq!(slider.background().height(), 140);
+
+    let rotate = RotateEngine::builder()
+        .size(140)
+        .images(vec![img1, img2])
+        .seed(8)
+        .generate();
+    assert_eq!(rotate.image().width(), 140);
+    assert_eq!(rotate.image().height(), 140);
+}
+
+#[test]
+#[cfg(all(feature = "text", feature = "audio"))]
+fn custom_audio_voice_and_missing_letters_and_math_times() {
+    struct RecordingVoice;
+    impl AudioVoice for RecordingVoice {
+        fn synthesize(&self, spoken_text: &str, _rng: &mut dyn rand::RngCore) -> Vec<u8> {
+            spoken_text.as_bytes().to_vec()
+        }
+    }
+
+    // Custom chars containing previously omitted I, L, O synthesize cleanly
+    let custom = TextEngine::builder().text("ILO").generate();
+    let wav = custom.to_wav();
+    assert!(wav.len() > 44);
+    assert_eq!(&wav[0..4], b"RIFF");
+
+    // Math multiplication renders "x" visually but passes "×" ("times") to AudioVoice
+    let mut saw_mul = false;
+    for seed in 0..30 {
+        let math = TextEngine::builder()
+            .mode(ChallengeMode::Math)
+            .seed(seed)
+            .generate();
+        if math.prompt().contains('x') {
+            let spoken = String::from_utf8(math.to_wav_with(&RecordingVoice)).unwrap();
+            assert!(spoken.contains('×'), "expected × in spoken math: {spoken}");
+            assert!(!spoken.contains('='));
+            assert!(!spoken.contains('?'));
+            assert!(
+                math.to_audio_data_uri_with(&RecordingVoice)
+                    .starts_with("data:audio/wav;base64,")
+            );
+            saw_mul = true;
+            break;
+        }
+    }
+    assert!(
+        saw_mul,
+        "expected at least one multiplication math challenge"
+    );
+}

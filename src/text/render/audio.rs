@@ -3,6 +3,26 @@ use std::f32::consts::TAU;
 
 const SAMPLE_RATE: u32 = 16_000;
 
+/// Pluggable audio synthesizer trait for accessible CAPTCHA audio generation.
+///
+/// Implement this trait to plug in pre-recorded human voice samples or a custom TTS
+/// engine while keeping the exact same [`crate::TextChallenge`] token binding.
+/// The built-in zero-dependency default is [`FormantVoice`].
+pub trait AudioVoice: Send + Sync {
+    /// Synthesizes a WAV audio payload for `spoken_text` using the provided RNG.
+    fn synthesize(&self, spoken_text: &str, rng: &mut dyn RngCore) -> Vec<u8>;
+}
+
+/// Built-in pure-Rust, zero-dependency 16 kHz mono 16-bit PCM formant synthesizer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FormantVoice;
+
+impl AudioVoice for FormantVoice {
+    fn synthesize(&self, spoken_text: &str, rng: &mut dyn RngCore) -> Vec<u8> {
+        synthesize_wav(spoken_text, rng)
+    }
+}
+
 /// Synthesizes a 16 kHz mono 16-bit PCM WAV audio CAPTCHA for `text`.
 pub(crate) fn synthesize_wav(text: &str, rng: &mut dyn RngCore) -> Vec<u8> {
     let mut samples: Vec<f32> = Vec::with_capacity(SAMPLE_RATE as usize * text.len().max(1));
@@ -137,6 +157,10 @@ fn char_to_phonemes(ch: char) -> &'static [Phoneme] {
             (320.0, 2250.0, 2950.0, 0.08, true, 0.02),
             (350.0, 2100.0, 2800.0, 0.07, false, 0.50),
         ],
+        'I' => &[
+            (720.0, 1200.0, 2500.0, 0.11, true, 0.02),
+            (360.0, 2150.0, 2850.0, 0.12, true, 0.02),
+        ],
         'J' => &[
             (280.0, 1900.0, 2700.0, 0.06, true, 0.30),
             (460.0, 2000.0, 2650.0, 0.10, true, 0.02),
@@ -147,6 +171,10 @@ fn char_to_phonemes(ch: char) -> &'static [Phoneme] {
             (460.0, 2000.0, 2650.0, 0.10, true, 0.02),
             (310.0, 2250.0, 2950.0, 0.10, true, 0.02),
         ],
+        'L' => &[
+            (550.0, 1800.0, 2500.0, 0.11, true, 0.02),
+            (350.0, 1100.0, 2650.0, 0.13, true, 0.03),
+        ],
         'M' => &[
             (550.0, 1800.0, 2500.0, 0.11, true, 0.02),
             (260.0, 1100.0, 2200.0, 0.13, true, 0.03),
@@ -154,6 +182,10 @@ fn char_to_phonemes(ch: char) -> &'static [Phoneme] {
         'N' => &[
             (550.0, 1800.0, 2500.0, 0.11, true, 0.02),
             (280.0, 1600.0, 2500.0, 0.13, true, 0.03),
+        ],
+        'O' => &[
+            (480.0, 950.0, 2400.0, 0.12, true, 0.02),
+            (340.0, 820.0, 2300.0, 0.12, true, 0.02),
         ],
         'P' => &[
             (250.0, 1100.0, 2200.0, 0.05, false, 0.48),
@@ -212,6 +244,14 @@ fn char_to_phonemes(ch: char) -> &'static [Phoneme] {
             (260.0, 1100.0, 2200.0, 0.06, true, 0.03),
             (720.0, 1200.0, 2500.0, 0.09, true, 0.02),
             (350.0, 2400.0, 3200.0, 0.08, false, 0.48),
+        ],
+        '×' | '*' => &[
+            // "times": /t/ /aɪ/ /m/ /z/
+            (300.0, 1800.0, 2700.0, 0.05, false, 0.50),
+            (720.0, 1200.0, 2500.0, 0.09, true, 0.02),
+            (360.0, 2150.0, 2850.0, 0.08, true, 0.02),
+            (260.0, 1100.0, 2200.0, 0.07, true, 0.03),
+            (250.0, 1700.0, 2600.0, 0.07, true, 0.35),
         ],
         _ => &[(500.0, 1500.0, 2500.0, 0.12, true, 0.05)],
     }

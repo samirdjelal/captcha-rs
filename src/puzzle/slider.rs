@@ -4,10 +4,14 @@ use crate::core::Engine;
 use crate::core::format::{ImageFormat, encode_data_uri, encode_dynamic_image};
 use crate::core::secret::SecretKey;
 use crate::error::{CaptchaError, VerifyError};
+use crate::puzzle::mask_sealed_8;
 use crate::rng::CaptchaRng;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, Rgba, RgbaImage};
 use rand::{Rng, RngCore};
 use std::sync::Arc;
+
+const SLIDER_SEAL_DOMAIN: &[u8] = b"captcha-rs:engine:slider-seal:v1\0";
+const MAX_BG_POOL: usize = 64;
 
 /// Reusable, `Clone + Send + Sync` interactive slider jigsaw CAPTCHA engine.
 #[derive(Debug, Clone)]
@@ -16,8 +20,9 @@ pub struct SliderEngine {
     height: u32,
     piece_size: u32,
     tolerance: u32,
+    decoys: usize,
     dark_mode: bool,
-    background: Option<Arc<DynamicImage>>,
+    backgrounds: Arc<[DynamicImage]>,
     seed: Option<u64>,
 }
 
@@ -46,8 +51,9 @@ pub struct SliderBuilder {
     height: u32,
     piece_size: u32,
     tolerance: u32,
+    decoys: usize,
     dark_mode: bool,
-    background: Option<Arc<DynamicImage>>,
+    backgrounds: Vec<DynamicImage>,
     seed: Option<u64>,
 }
 
@@ -58,8 +64,9 @@ impl Default for SliderBuilder {
             height: 150,
             piece_size: 44,
             tolerance: 6,
+            decoys: 0,
             dark_mode: false,
-            background: None,
+            backgrounds: Vec::new(),
             seed: None,
         }
     }
@@ -100,6 +107,14 @@ impl SliderBuilder {
         self
     }
 
+    /// Sets the number of decoy recesses with mismatched jigsaw shapes (`0..=3`, default `0`)
+    /// to deter naive darkness/bounding-box solvers.
+    #[must_use]
+    pub fn decoys(mut self, count: usize) -> Self {
+        self.decoys = count.min(3);
+        self
+    }
+
     /// Enables dark-themed procedural bokeh scene generation.
     #[must_use]
     pub fn dark_mode(mut self, dark: bool) -> Self {
@@ -107,10 +122,20 @@ impl SliderBuilder {
         self
     }
 
-    /// Supplies a custom background image instead of generating a procedural scene.
+    /// Supplies a single custom background image instead of generating a procedural scene.
     #[must_use]
     pub fn background(mut self, image: DynamicImage) -> Self {
-        self.background = Some(Arc::new(image));
+        self.backgrounds = vec![image];
+        self
+    }
+
+    /// Supplies a pool of custom background images sampled randomly per challenge (max 64).
+    ///
+    /// Using a pool of real photographs makes automated template-matching solvers dramatically
+    /// harder compared to procedural bokeh scenes.
+    #[must_use]
+    pub fn backgrounds(mut self, images: Vec<DynamicImage>) -> Self {
+        self.backgrounds = images.into_iter().take(MAX_BG_POOL).collect();
         self
     }
 
@@ -129,8 +154,9 @@ impl SliderBuilder {
             height: self.height,
             piece_size: self.piece_size,
             tolerance: self.tolerance,
+            decoys: self.decoys,
             dark_mode: self.dark_mode,
-            background: self.background,
+            backgrounds: Arc::from(self.backgrounds),
             seed: self.seed,
         }
     }
@@ -217,15 +243,17 @@ impl SliderEngine {
     fn generate_pair(&self) -> (SliderChallenge, SliderSecret) {
         let mut rng = CaptchaRng::from_seed(self.seed);
 
-        let mut bg = match &self.background {
-            Some(img) => img
+        let mut bg = if self.backgrounds.is_empty() {
+            generate_scene(self.width, self.height, self.dark_mode, &mut rng)
+        } else {
+            let idx = rng.random_range(0..self.backgrounds.len());
+            self.backgrounds[idx]
                 .resize_exact(
                     self.width,
                     self.height,
                     image::imageops::FilterType::Triangle,
                 )
-                .to_rgb8(),
-            None => generate_scene(self.width, self.height, self.dark_mode, &mut rng),
+                .to_rgb8()
         };
 
         let tab_r = (self.piece_size / 5).max(5);
@@ -246,7 +274,8 @@ impl SliderEngine {
         let target_y = rng.random_range(min_y..=max_y);
 
         let mut piece: RgbaImage = ImageBuffer::from_pixel(piece_w, piece_h, Rgba([0, 0, 0, 0]));
-        let mask = build_jigsaw_mask(piece_w, piece_h, body_size, tab_r);
+        let edges = random_jigsaw_edges(&mut rng);
+        let mask = build_jigsaw_mask(piece_w, piece_h, body_size, tab_r, edges);
 
         for py in 0..piece_h {
             for px in 0..piece_w {
@@ -284,6 +313,33 @@ impl SliderEngine {
             }
         }
 
+        // Optional decoy recesses with distinct jigsaw shapes placed away from the true target
+        if self.decoys > 0 && self.width > piece_w + 16 {
+            let decoy_min_x = 8u32;
+            let decoy_max_x = self.width.saturating_sub(piece_w + 8).max(decoy_min_x);
+            let mut placed_x = vec![target_x];
+            for _ in 0..self.decoys {
+                for _attempt in 0..12 {
+                    let dx = rng.random_range(decoy_min_x..=decoy_max_x);
+                    if placed_x
+                        .iter()
+                        .all(|&px| px.abs_diff(dx) >= piece_w.saturating_sub(tab_r))
+                    {
+                        let mut decoy_edges = random_jigsaw_edges(&mut rng);
+                        if decoy_edges == edges {
+                            decoy_edges[0] = decoy_edges[0].flip();
+                        }
+                        let decoy_mask =
+                            build_jigsaw_mask(piece_w, piece_h, body_size, tab_r, decoy_edges);
+                        let dy = rng.random_range(min_y..=max_y);
+                        stamp_recess(&mut bg, &decoy_mask, piece_w, piece_h, dx, dy);
+                        placed_x.push(dx);
+                        break;
+                    }
+                }
+            }
+        }
+
         let challenge = SliderChallenge {
             background: DynamicImage::ImageRgb8(bg),
             piece: DynamicImage::ImageRgba8(piece),
@@ -309,26 +365,27 @@ impl Engine for SliderEngine {
         Ok(self.generate_pair())
     }
 
-    fn seal(&self, secret: &Self::Secret, _key: &SecretKey, _jti: &[u8; 16]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8);
-        out.extend_from_slice(&secret.target_x.to_be_bytes());
-        out.extend_from_slice(&secret.tolerance.to_be_bytes());
-        out
+    fn seal(&self, secret: &Self::Secret, key: &SecretKey, jti: &[u8; 16]) -> Vec<u8> {
+        let mut plain = [0u8; 8];
+        plain[0..4].copy_from_slice(&secret.target_x.to_be_bytes());
+        plain[4..8].copy_from_slice(&secret.tolerance.to_be_bytes());
+        mask_sealed_8(SLIDER_SEAL_DOMAIN, key, jti, plain).to_vec()
     }
 
     fn verify_sealed(
         &self,
         sealed: &[u8],
         submitted_x: Self::Response<'_>,
-        _key: &SecretKey,
-        _jti: &[u8; 16],
+        key: &SecretKey,
+        jti: &[u8; 16],
     ) -> Result<(), VerifyError> {
-        if sealed.len() != 8 {
-            return Err(VerifyError::MalformedPayload);
-        }
-        let target_x = i32::from_be_bytes(sealed[0..4].try_into().unwrap());
-        let tolerance = u32::from_be_bytes(sealed[4..8].try_into().unwrap());
-        if (submitted_x - target_x).unsigned_abs() <= tolerance {
+        let cipher: [u8; 8] = sealed
+            .try_into()
+            .map_err(|_| VerifyError::MalformedPayload)?;
+        let plain = mask_sealed_8(SLIDER_SEAL_DOMAIN, key, jti, cipher);
+        let target_x = i32::from_be_bytes(plain[0..4].try_into().unwrap());
+        let tolerance = u32::from_be_bytes(plain[4..8].try_into().unwrap());
+        if submitted_x.abs_diff(target_x) <= tolerance {
             Ok(())
         } else {
             Err(VerifyError::WrongSolution)
@@ -336,29 +393,115 @@ impl Engine for SliderEngine {
     }
 }
 
-fn build_jigsaw_mask(w: u32, h: u32, body: u32, tab_r: u32) -> Vec<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeShape {
+    Flat,
+    Tab,
+    Notch,
+}
+
+impl EdgeShape {
+    fn flip(self) -> Self {
+        match self {
+            Self::Tab => Self::Notch,
+            Self::Notch => Self::Tab,
+            Self::Flat => Self::Tab,
+        }
+    }
+}
+
+/// Randomly picks `[top, right, bottom, left]` jigsaw edge shapes with at least 2 non-flat edges.
+fn random_jigsaw_edges(rng: &mut dyn RngCore) -> [EdgeShape; 4] {
+    let mut edges = [EdgeShape::Flat; 4];
+    for e in &mut edges {
+        *e = match rng.random_range(0..3u8) {
+            0 => EdgeShape::Flat,
+            1 => EdgeShape::Tab,
+            _ => EdgeShape::Notch,
+        };
+    }
+    let non_flat = edges.iter().filter(|&&e| e != EdgeShape::Flat).count();
+    if non_flat < 2 {
+        edges[0] = EdgeShape::Tab;
+        edges[1] = EdgeShape::Notch;
+    }
+    edges
+}
+
+fn stamp_recess(bg: &mut RgbImage, mask: &[bool], pw: u32, ph: u32, ox: u32, oy: u32) {
+    for py in 0..ph {
+        for px in 0..pw {
+            if !mask[(py * pw + px) as usize] {
+                continue;
+            }
+            let bx = ox + px;
+            let by = oy + py;
+            if bx >= bg.width() || by >= bg.height() {
+                continue;
+            }
+            let src = *bg.get_pixel(bx, by);
+            if is_mask_border(mask, pw, ph, px, py) {
+                bg.put_pixel(
+                    bx,
+                    by,
+                    Rgb([
+                        src.0[0].saturating_sub(75),
+                        src.0[1].saturating_sub(75),
+                        src.0[2].saturating_sub(75),
+                    ]),
+                );
+            } else {
+                bg.put_pixel(
+                    bx,
+                    by,
+                    Rgb([
+                        (src.0[0] as u16 * 42 / 100) as u8,
+                        (src.0[1] as u16 * 42 / 100) as u8,
+                        (src.0[2] as u16 * 42 / 100) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+}
+
+fn build_jigsaw_mask(w: u32, h: u32, body: u32, tab_r: u32, edges: [EdgeShape; 4]) -> Vec<bool> {
     let mut mask = vec![false; (w * h) as usize];
     let x0 = tab_r;
     let y0 = tab_r;
     let x1 = tab_r + body;
     let y1 = tab_r + body;
 
-    let top_cx = (x0 + x1) as f32 * 0.5;
-    let top_cy = y0 as f32;
-    let right_cx = x1 as f32;
-    let right_cy = (y0 + y1) as f32 * 0.5;
-    let left_cx = x0 as f32;
-    let left_cy = (y0 + y1) as f32 * 0.5;
+    let centers = [
+        ((x0 + x1) as f32 * 0.5, y0 as f32), // top
+        (x1 as f32, (y0 + y1) as f32 * 0.5), // right
+        ((x0 + x1) as f32 * 0.5, y1 as f32), // bottom
+        (x0 as f32, (y0 + y1) as f32 * 0.5), // left
+    ];
     let r2 = (tab_r as f32) * (tab_r as f32);
+    let notch_r2 = r2 * 0.85;
 
     for py in 0..h {
+        let pyf = py as f32;
         for px in 0..w {
-            let in_body = px >= x0 && px < x1 && py >= y0 && py < y1;
-            let in_top_tab = dist2(px as f32, py as f32, top_cx, top_cy) <= r2;
-            let in_right_tab = dist2(px as f32, py as f32, right_cx, right_cy) <= r2;
-            let in_left_notch = dist2(px as f32, py as f32, left_cx, left_cy) <= r2 * 0.85;
-            mask[(py * w + px) as usize] =
-                (in_body || in_top_tab || in_right_tab) && !in_left_notch;
+            let pxf = px as f32;
+            let mut inside = px >= x0 && px < x1 && py >= y0 && py < y1;
+            for (&shape, &(cx, cy)) in edges.iter().zip(centers.iter()) {
+                match shape {
+                    EdgeShape::Tab => {
+                        if dist2(pxf, pyf, cx, cy) <= r2 {
+                            inside = true;
+                        }
+                    }
+                    EdgeShape::Notch => {
+                        if dist2(pxf, pyf, cx, cy) <= notch_r2 {
+                            inside = false;
+                        }
+                    }
+                    EdgeShape::Flat => {}
+                }
+            }
+            mask[(py * w + px) as usize] = inside;
         }
     }
     mask

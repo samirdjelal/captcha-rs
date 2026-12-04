@@ -8,7 +8,8 @@
 //! ```
 
 pub use crate::core::{
-    AsyncReplayStore, Engine, ImageFormat, InMemoryReplayStore, ReplayStore, SecretKey,
+    AsyncReplayStore, Engine, ImageFormat, InMemoryReplayStore, ReplayResultFuture, ReplayStore,
+    SecretKey,
 };
 pub use crate::error::{CaptchaError, VerifyError};
 
@@ -28,11 +29,16 @@ pub use crate::text::{
     },
 };
 
+#[cfg(feature = "audio")]
+pub use crate::text::{AudioVoice, FormantVoice};
+
 #[cfg(feature = "text")]
 pub use crate::{captcha, filters, font_pool, palette, text_engine};
 
 #[cfg(feature = "pow")]
-pub use crate::pow::{AltchaChallenge, AltchaSolution, PowChallenge, PowEngine, PowSecret};
+pub use crate::pow::{
+    AltchaChallenge, AltchaSolution, PowAlgorithm, PowChallenge, PowEngine, PowSecret,
+};
 
 #[cfg(feature = "puzzle")]
 pub use crate::puzzle::{

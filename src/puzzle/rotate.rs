@@ -4,11 +4,15 @@ use crate::core::Engine;
 use crate::core::format::{ImageFormat, encode_data_uri, encode_dynamic_image};
 use crate::core::secret::SecretKey;
 use crate::error::{CaptchaError, VerifyError};
+use crate::puzzle::mask_sealed_8;
 use crate::puzzle::slider::generate_scene;
 use crate::rng::CaptchaRng;
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage, Rgba, RgbaImage};
 use rand::{Rng, RngCore};
 use std::sync::Arc;
+
+const ROTATE_SEAL_DOMAIN: &[u8] = b"captcha-rs:engine:rotate-seal:v1\0";
+const MAX_IMAGE_POOL: usize = 64;
 
 /// Reusable, `Clone + Send + Sync` interactive rotate-to-upright CAPTCHA engine.
 #[derive(Debug, Clone)]
@@ -16,7 +20,7 @@ pub struct RotateEngine {
     size: u32,
     tolerance_deg: u32,
     dark_mode: bool,
-    source_image: Option<Arc<DynamicImage>>,
+    source_images: Arc<[DynamicImage]>,
     seed: Option<u64>,
 }
 
@@ -44,7 +48,7 @@ pub struct RotateBuilder {
     size: u32,
     tolerance_deg: u32,
     dark_mode: bool,
-    source_image: Option<Arc<DynamicImage>>,
+    source_images: Vec<DynamicImage>,
     seed: Option<u64>,
 }
 
@@ -54,7 +58,7 @@ impl Default for RotateBuilder {
             size: 180,
             tolerance_deg: 12,
             dark_mode: false,
-            source_image: None,
+            source_images: Vec::new(),
             seed: None,
         }
     }
@@ -82,10 +86,20 @@ impl RotateBuilder {
         self
     }
 
-    /// Supplies a custom upright source image to crop and rotate.
+    /// Supplies a single custom upright source image to crop and rotate.
     #[must_use]
     pub fn image(mut self, image: DynamicImage) -> Self {
-        self.source_image = Some(Arc::new(image));
+        self.source_images = vec![image];
+        self
+    }
+
+    /// Supplies a pool of custom upright source images sampled randomly per challenge (max 64).
+    ///
+    /// Using a pool of real photographs/icons makes automated orientation solvers significantly
+    /// harder compared to the procedural pointer scene.
+    #[must_use]
+    pub fn images(mut self, images: Vec<DynamicImage>) -> Self {
+        self.source_images = images.into_iter().take(MAX_IMAGE_POOL).collect();
         self
     }
 
@@ -103,7 +117,7 @@ impl RotateBuilder {
             size: self.size,
             tolerance_deg: self.tolerance_deg,
             dark_mode: self.dark_mode,
-            source_image: self.source_image,
+            source_images: Arc::from(self.source_images),
             seed: self.seed,
         }
     }
@@ -168,11 +182,13 @@ impl RotateEngine {
         let mut rng = CaptchaRng::from_seed(self.seed);
         let size = self.size;
 
-        let upright = match &self.source_image {
-            Some(img) => img
+        let upright = if self.source_images.is_empty() {
+            generate_upright_arrow_scene(size, self.dark_mode, &mut rng)
+        } else {
+            let idx = rng.random_range(0..self.source_images.len());
+            self.source_images[idx]
                 .resize_exact(size, size, image::imageops::FilterType::Triangle)
-                .to_rgb8(),
-            None => generate_upright_arrow_scene(size, self.dark_mode, &mut rng),
+                .to_rgb8()
         };
 
         let applied_rotation_deg: u32 = rng.random_range(35..=325);
@@ -202,25 +218,26 @@ impl Engine for RotateEngine {
         Ok(self.generate_pair())
     }
 
-    fn seal(&self, secret: &Self::Secret, _key: &SecretKey, _jti: &[u8; 16]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8);
-        out.extend_from_slice(&secret.expected_angle_deg.to_be_bytes());
-        out.extend_from_slice(&secret.tolerance_deg.to_be_bytes());
-        out
+    fn seal(&self, secret: &Self::Secret, key: &SecretKey, jti: &[u8; 16]) -> Vec<u8> {
+        let mut plain = [0u8; 8];
+        plain[0..4].copy_from_slice(&secret.expected_angle_deg.to_be_bytes());
+        plain[4..8].copy_from_slice(&secret.tolerance_deg.to_be_bytes());
+        mask_sealed_8(ROTATE_SEAL_DOMAIN, key, jti, plain).to_vec()
     }
 
     fn verify_sealed(
         &self,
         sealed: &[u8],
         submitted_angle_deg: Self::Response<'_>,
-        _key: &SecretKey,
-        _jti: &[u8; 16],
+        key: &SecretKey,
+        jti: &[u8; 16],
     ) -> Result<(), VerifyError> {
-        if sealed.len() != 8 {
-            return Err(VerifyError::MalformedPayload);
-        }
-        let target = i32::from_be_bytes(sealed[0..4].try_into().unwrap());
-        let tolerance = u32::from_be_bytes(sealed[4..8].try_into().unwrap());
+        let cipher: [u8; 8] = sealed
+            .try_into()
+            .map_err(|_| VerifyError::MalformedPayload)?;
+        let plain = mask_sealed_8(ROTATE_SEAL_DOMAIN, key, jti, cipher);
+        let target = i32::from_be_bytes(plain[0..4].try_into().unwrap());
+        let tolerance = u32::from_be_bytes(plain[4..8].try_into().unwrap());
         if angular_distance_deg(submitted_angle_deg, target) <= tolerance {
             Ok(())
         } else {
@@ -231,7 +248,7 @@ impl Engine for RotateEngine {
 
 #[inline]
 fn angular_distance_deg(a: i32, b: i32) -> u32 {
-    let diff = (a - b).rem_euclid(360) as u32;
+    let diff = (i64::from(a) - i64::from(b)).rem_euclid(360) as u32;
     diff.min(360 - diff)
 }
 

@@ -66,6 +66,8 @@ pub enum VerifyError {
     MalformedPayload,
     /// The system clock returned a timestamp prior to the Unix epoch.
     ClockError,
+    /// The configured replay store failed (e.g., capacity exhausted or backend unavailable).
+    ReplayStoreError(String),
 }
 
 impl fmt::Display for VerifyError {
@@ -79,6 +81,7 @@ impl fmt::Display for VerifyError {
             Self::WrongSolution => write!(f, "incorrect solution"),
             Self::MalformedPayload => write!(f, "malformed token payload"),
             Self::ClockError => write!(f, "system clock is before UNIX_EPOCH"),
+            Self::ReplayStoreError(msg) => write!(f, "replay store error: {msg}"),
         }
     }
 }

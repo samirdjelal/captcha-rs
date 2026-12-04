@@ -61,8 +61,8 @@ pub mod puzzle;
 // ------------------------------------------------------------------
 
 pub use core::{
-    AsyncReplayStore, Engine, ImageFormat, InMemoryReplayStore, ReplayFuture, ReplayStore,
-    SecretKey,
+    AsyncReplayStore, Engine, ImageFormat, InMemoryReplayStore, ReplayFuture, ReplayResultFuture,
+    ReplayStore, SecretKey,
 };
 pub use error::{CaptchaError, VerifyError};
 
@@ -78,8 +78,11 @@ pub use text::{
     Palette, TextChallenge, TextEngine, TextEngineBuilder, TextSecret, Theme,
 };
 
+#[cfg(feature = "audio")]
+pub use text::{AudioVoice, FormantVoice};
+
 #[cfg(feature = "pow")]
-pub use pow::{AltchaChallenge, AltchaSolution, PowChallenge, PowEngine, PowSecret};
+pub use pow::{AltchaChallenge, AltchaSolution, PowAlgorithm, PowChallenge, PowEngine, PowSecret};
 
 #[cfg(feature = "puzzle")]
 pub use puzzle::{

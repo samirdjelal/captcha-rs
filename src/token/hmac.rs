@@ -64,6 +64,18 @@ impl TokenCodec for HmacTokenCodec {
         token: &str,
         leeway_secs: u64,
     ) -> Result<TokenPayload, VerifyError> {
+        let now = now_unix_secs()?;
+        self.decode_at(key, expected_domain, token, leeway_secs, now)
+    }
+
+    fn decode_at(
+        &self,
+        key: &SecretKey,
+        expected_domain: &str,
+        token: &str,
+        leeway_secs: u64,
+        now_unix: u64,
+    ) -> Result<TokenPayload, VerifyError> {
         let mut parts = token.split('.');
         let prefix = parts.next().ok_or(VerifyError::InvalidToken)?;
         let body_b64 = parts.next().ok_or(VerifyError::InvalidToken)?;
@@ -103,8 +115,7 @@ impl TokenCodec for HmacTokenCodec {
             return Err(VerifyError::DomainMismatch);
         }
 
-        let now = now_unix_secs()?;
-        if now > exp.saturating_add(leeway_secs) {
+        if now_unix > exp.saturating_add(leeway_secs) {
             return Err(VerifyError::Expired);
         }
 

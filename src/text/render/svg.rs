@@ -1,9 +1,60 @@
 use crate::text::config::TextConfig;
 use ab_glyph::{Font, OutlineCurve};
+use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
+use std::f32::consts::TAU;
 use std::fmt::Write;
 
+struct GlyphAffine {
+    cos_a: f32,
+    sin_a: f32,
+    skew: f32,
+    tx: f32,
+    ty: f32,
+    wave_amp: f32,
+    wave_freq: f32,
+    phase_x: f32,
+    phase_y: f32,
+    vertex_jitter: f32,
+}
+
+impl GlyphAffine {
+    #[inline]
+    fn map_point(&self, lx: f32, ly: f32, rng: &mut dyn RngCore) -> (f32, f32) {
+        // Apply horizontal skew first, then rotation, then translation
+        let sx = lx + self.skew * ly;
+        let rx = self.cos_a * sx - self.sin_a * ly + self.tx;
+        let ry = self.sin_a * sx + self.cos_a * ly + self.ty;
+
+        let (wx, wy) = if self.wave_amp > 0.0 {
+            (
+                self.wave_amp * (ry * self.wave_freq + self.phase_x).sin(),
+                self.wave_amp * (rx * self.wave_freq + self.phase_y).cos(),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let (jx, jy) = if self.vertex_jitter > 0.0 {
+            (
+                rng.random_range(-self.vertex_jitter..=self.vertex_jitter) * 0.25,
+                rng.random_range(-self.vertex_jitter..=self.vertex_jitter) * 0.25,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        (rx + wx + jx, ry + wy + jy)
+    }
+}
+
 /// Pure-Rust vector `<svg>` renderer built directly from `ab_glyph` glyph outlines.
+///
+/// Anti-OCR hardening:
+/// - All affine transforms (translation, rotation, shear) and sinusoidal wave warps are baked
+///   directly into absolute `<path>` coordinates (no plaintext `transform="..."` attributes).
+/// - Glyph `<path>` elements are emitted in shuffled DOM order alongside optional decoy
+///   interference paths so DOM order does not reveal reading order.
 pub(crate) fn render_svg(config: &TextConfig, display_text: &str, rng: &mut dyn RngCore) -> String {
     let palette = config.resolved_palette();
     let w = config.width;
@@ -33,23 +84,40 @@ pub(crate) fn render_svg(config: &TextConfig, display_text: &str, rng: &mut dyn 
         }
     }
 
+    let wave_amp = if config.distortion > 0 {
+        (config.distortion as f32 * 0.85).min(6.0)
+    } else {
+        0.0
+    };
+    let wave_freq = 0.045 + rng.random_range(0.0..0.025) * (config.distortion as f32).min(6.0);
+    let phase_x: f32 = rng.random_range(0.0..TAU);
+    let phase_y: f32 = rng.random_range(0.0..TAU);
+
     if config.grid_spacing >= 4 {
         let grid_color = if config.is_dark() {
             "#96a0b4"
         } else {
             "#6e7d91"
         };
-        let phase_x = rng.random_range(0..config.grid_spacing);
-        let phase_y = rng.random_range(0..config.grid_spacing);
+        let phase_gx = rng.random_range(0..config.grid_spacing);
+        let phase_gy = rng.random_range(0..config.grid_spacing);
+        let grid_amp = wave_amp.max(1.2);
         let mut grid_path = String::new();
-        let mut x = phase_x;
+
+        let mut x = phase_gx;
         while x < w {
-            let _ = write!(grid_path, "M{x} 0V{h}");
+            let xf = x as f32;
+            let mid_y = h as f32 * 0.5;
+            let cx = xf + grid_amp * (mid_y * wave_freq + phase_x).sin();
+            let _ = write!(grid_path, "M{xf:.1} 0Q{cx:.1} {mid_y:.1} {xf:.1} {h}");
             x = x.saturating_add(config.grid_spacing);
         }
-        let mut y = phase_y;
+        let mut y = phase_gy;
         while y < h {
-            let _ = write!(grid_path, "M0 {y}H{w}");
+            let yf = y as f32;
+            let mid_x = w as f32 * 0.5;
+            let cy = yf + grid_amp * (mid_x * wave_freq + phase_y).cos();
+            let _ = write!(grid_path, "M0 {yf:.1}Q{mid_x:.1} {cy:.1} {w} {yf:.1}");
             y = y.saturating_add(config.grid_spacing);
         }
         let _ = write!(
@@ -70,8 +138,11 @@ pub(crate) fn render_svg(config: &TextConfig, display_text: &str, rng: &mut dyn 
         let start_x = ((w as f32 - total_span) * 0.5).max(margin_x);
         let base_scale = (h as f32 * 0.70).min(base_stride * 1.30).clamp(14.0, 180.0);
 
-        let wave_jitter = (config.distortion as f32 * 0.35).min(4.0);
+        let vertex_jitter = (config.distortion as f32 * 0.35).min(4.0);
         let shadow_hex = palette.shadow.to_hex();
+
+        let mut shadow_elements: Vec<String> = Vec::with_capacity(count);
+        let mut fg_elements: Vec<String> = Vec::with_capacity(count + 4);
 
         for (i, &ch) in chars.iter().enumerate() {
             let font = config.fonts.pick(rng);
@@ -91,17 +162,16 @@ pub(crate) fn render_svg(config: &TextConfig, display_text: &str, rng: &mut dyn 
             let upem = font.units_per_em().unwrap_or(1000.0);
             let factor = px_scale / upem;
 
-            let rot_deg = if config.transform.max_rotation_deg > 0.0 {
+            let rot_rad = if config.transform.max_rotation_deg > 0.0 {
                 rng.random_range(
                     -config.transform.max_rotation_deg..=config.transform.max_rotation_deg,
                 )
+                .to_radians()
             } else {
                 0.0
             };
-            let skew_deg = if config.transform.max_skew > 0.0 {
+            let skew = if config.transform.max_skew > 0.0 {
                 rng.random_range(-config.transform.max_skew..=config.transform.max_skew)
-                    .atan()
-                    .to_degrees()
             } else {
                 0.0
             };
@@ -123,34 +193,75 @@ pub(crate) fn render_svg(config: &TextConfig, display_text: &str, rng: &mut dyn 
             let b = outline.bounds;
             let cx_local = (b.min.x + b.max.x) * 0.5 * factor;
             let cy_local = (b.min.y + b.max.y) * 0.5 * factor;
-
-            let path_d = build_outline_path(
-                &outline.curves,
-                factor,
-                cx_local,
-                cy_local,
-                wave_jitter,
-                rng,
-            );
             let tx = start_x + (i as f32) * effective_stride + base_stride * 0.5 + jx;
             let ty = (h as f32) * 0.5 + jy;
 
+            let affine = GlyphAffine {
+                cos_a: rot_rad.cos(),
+                sin_a: rot_rad.sin(),
+                skew,
+                tx,
+                ty,
+                wave_amp,
+                wave_freq,
+                phase_x,
+                phase_y,
+                vertex_jitter,
+            };
+
             if config.drop_shadow {
-                let _ = write!(
-                    svg,
-                    r#"<path d="{path_d}" fill="{shadow_hex}" transform="translate({:.1},{:.1}) rotate({:.1}) skewX({:.1})"/>"#,
-                    tx + 2.0,
-                    ty + 2.0,
-                    rot_deg,
-                    skew_deg
+                let shadow_affine = GlyphAffine {
+                    tx: tx + 2.0,
+                    ty: ty + 2.0,
+                    ..affine
+                };
+                let shadow_d = build_baked_outline_path(
+                    &outline.curves,
+                    factor,
+                    cx_local,
+                    cy_local,
+                    &shadow_affine,
+                    rng,
                 );
+                shadow_elements.push(format!(r#"<path d="{shadow_d}" fill="{shadow_hex}"/>"#));
             }
 
-            let _ = write!(
-                svg,
-                r#"<path d="{path_d}" fill="{color_hex}" transform="translate({:.1},{:.1}) rotate({:.1}) skewX({:.1})"/>"#,
-                tx, ty, rot_deg, skew_deg
-            );
+            let path_d =
+                build_baked_outline_path(&outline.curves, factor, cx_local, cy_local, &affine, rng);
+            fg_elements.push(format!(r#"<path d="{path_d}" fill="{color_hex}"/>"#));
+        }
+
+        // Interleave small filled decoy path slivers using matching foreground colors
+        if config.distortion > 0 || config.complexity > 1 {
+            let decoy_count = (config.complexity as usize).clamp(1, 4);
+            for _ in 0..decoy_count {
+                let color_hex = palette.pick_foreground(rng).to_hex();
+                let x0 = rng.random_range(4.0..=(w as f32 - 8.0).max(5.0));
+                let y0 = rng.random_range(4.0..=(h as f32 - 8.0).max(5.0));
+                let dx = rng.random_range(-9.0_f32..=9.0);
+                let dy = rng.random_range(-7.0_f32..=7.0);
+                let thick = rng.random_range(0.8_f32..=1.6);
+                let x1 = (x0 + dx).clamp(1.0, w as f32 - 1.0);
+                let y1 = (y0 + dy).clamp(1.0, h as f32 - 1.0);
+                fg_elements.push(format!(
+                    r#"<path d="M{x0:.1} {y0:.1}L{x1:.1} {y1:.1}L{:.1} {:.1}L{:.1} {:.1}Z" fill="{color_hex}"/>"#,
+                    x1 + thick,
+                    y1 + thick,
+                    x0 + thick,
+                    y0 + thick,
+                ));
+            }
+        }
+
+        // Shuffle DOM emission order so index in SVG never leaks reading order
+        shadow_elements.shuffle(rng);
+        fg_elements.shuffle(rng);
+
+        for elem in shadow_elements {
+            svg.push_str(&elem);
+        }
+        for elem in fg_elements {
+            svg.push_str(&elem);
         }
     }
 
@@ -201,29 +312,21 @@ pub(crate) fn render_svg(config: &TextConfig, display_text: &str, rng: &mut dyn 
     svg
 }
 
-fn build_outline_path(
+fn build_baked_outline_path(
     curves: &[OutlineCurve],
     factor: f32,
     cx: f32,
     cy: f32,
-    jitter: f32,
+    affine: &GlyphAffine,
     rng: &mut dyn RngCore,
 ) -> String {
     let mut d = String::with_capacity(curves.len() * 24);
     let mut last_end: Option<(f32, f32)> = None;
 
     let map_pt = |p: ab_glyph::Point, rng: &mut dyn RngCore| -> (f32, f32) {
-        let jx = if jitter > 0.0 {
-            rng.random_range(-jitter..=jitter) * 0.25
-        } else {
-            0.0
-        };
-        let jy = if jitter > 0.0 {
-            rng.random_range(-jitter..=jitter) * 0.25
-        } else {
-            0.0
-        };
-        (p.x * factor - cx + jx, -(p.y * factor - cy) + jy)
+        let lx = p.x * factor - cx;
+        let ly = -(p.y * factor - cy);
+        affine.map_point(lx, ly, rng)
     };
 
     for curve in curves {

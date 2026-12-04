@@ -9,7 +9,7 @@ Copy-pasteable production patterns for **Axum**, **Actix-web**, distributed **Re
 In multi-instance or serverless deployments, replace `InMemoryReplayStore` with an atomic Redis `SET key 1 EX ttl NX` store:
 
 ```rust,ignore
-use captcha_rs::{AsyncReplayStore, ReplayFuture};
+use captcha_rs::{AsyncReplayStore, ReplayFuture, ReplayResultFuture};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
@@ -25,6 +25,15 @@ impl RedisReplayStore {
 
 impl AsyncReplayStore for RedisReplayStore {
     fn consume_async<'a>(&'a self, token_id: &'a str, expires_at_unix: u64) -> ReplayFuture<'a> {
+        let fut = self.try_consume_async(token_id, expires_at_unix);
+        Box::pin(async move { fut.await.unwrap_or(false) })
+    }
+
+    fn try_consume_async<'a>(
+        &'a self,
+        token_id: &'a str,
+        expires_at_unix: u64,
+    ) -> ReplayResultFuture<'a> {
         let client = self.client.clone();
         let key = format!("captcha:used:{token_id}");
         Box::pin(async move {
@@ -34,21 +43,23 @@ impl AsyncReplayStore for RedisReplayStore {
                 .unwrap_or(0);
             let ttl = expires_at_unix.saturating_sub(now).max(1);
 
-            let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
-                return false; // fail closed on Redis outage
-            };
+            let mut conn = client
+                .get_multiplexed_async_connection()
+                .await
+                .map_err(|e| format!("redis connect failed: {e}"))?;
 
             // Atomic SET key "1" NX EX <ttl>: returns Some("OK") only on first use
-            let res: redis::RedisResult<Option<String>> = redis::cmd("SET")
+            let res: Option<String> = redis::cmd("SET")
                 .arg(&key)
                 .arg("1")
                 .arg("NX")
                 .arg("EX")
                 .arg(ttl)
                 .query_async(&mut conn)
-                .await;
+                .await
+                .map_err(|e| format!("redis SET failed: {e}"))?;
 
-            matches!(res, Ok(Some(_)))
+            Ok(res.is_some())
         })
     }
 }
@@ -113,6 +124,7 @@ async fn submit_form(
             VerifyError::WrongSolution => (StatusCode::BAD_REQUEST, "Incorrect CAPTCHA"),
             VerifyError::Expired => (StatusCode::GONE, "CAPTCHA expired — please refresh"),
             VerifyError::Replayed => (StatusCode::CONFLICT, "CAPTCHA already used"),
+            VerifyError::ReplayStoreError(_) => (StatusCode::SERVICE_UNAVAILABLE, "Try again later"),
             _ => (StatusCode::BAD_REQUEST, "Invalid CAPTCHA token"),
         })?;
 

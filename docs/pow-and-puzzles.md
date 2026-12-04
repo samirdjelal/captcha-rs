@@ -62,15 +62,15 @@ If you want a ready-made browser widget immediately, use `issue_altcha` and `ver
 }
 ```
 
-**Tuning `max_number`:** Typical browser values are `50_000`–`200_000` (~50–250 ms in Web Crypto / JS). Higher values slow down bot farms at the cost of slightly longer client solve time (clamped to `10..=10_000_000`).
+**Tuning `max_number` & algorithms:** Typical browser values are `50_000`–`200_000` (~50–250 ms in Web Crypto / JS). Higher values slow down bot farms at the cost of slightly longer client solve time (clamped to `10..=10_000_000`). Use `.with_algorithm(PowAlgorithm::Sha384 | PowAlgorithm::Sha512)` for stronger hash variants and `PowEngine::verify_fields_hash` to verify ALTCHA form-field integrity digests.
 
 ---
 
 ## 2. Interactive Slider Jigsaw Puzzle (`feature = "puzzle"`)
 
-`SliderEngine` generates a bokeh geometric scene (or accepts your own custom `.background(image)`), cuts out a jigsaw piece with an alpha channel, darkens the target recess, and verifies the user's submitted horizontal `x` coordinate within `±tolerance` pixels.
+`SliderEngine` generates a bokeh geometric scene (or samples from your own custom `.backgrounds(vec![...])` image pool), cuts out a jigsaw piece with randomized tab/notch edges and an alpha channel, optionally stamps mismatched `.decoys(count)` recesses, and encrypts `(target_x, tolerance)` inside the token before outer HMAC signing.
 
-> **Tip:** Always encode `piece` with `ImageFormat::Png` or `ImageFormat::Webp` (not JPEG) to preserve alpha transparency.
+> **Security Tip:** Always enable `.consume_on_attempt(true)` on `CaptchaService<SliderEngine>` (and `RotateEngine`) so a bot cannot probe multiple coordinates against the same token. Always encode `piece` with `ImageFormat::Png` or `ImageFormat::Webp` (not JPEG) to preserve alpha transparency.
 
 ```rust
 #[cfg(all(feature = "puzzle", feature = "png"))]
@@ -81,10 +81,12 @@ If you want a ready-made browser widget immediately, use `issue_altcha` and `ver
         .size(300, 150)
         .piece_size(44)
         .tolerance(6)
+        .decoys(1)
         .dark_mode(true)
         .build();
 
     let service = CaptchaService::new(engine, SecretKey::new("server-secret"))
+        .consume_on_attempt(true)
         .replay_store(InMemoryReplayStore::new(50_000));
 
     let issued = service.issue().unwrap();
@@ -105,7 +107,7 @@ If you want a ready-made browser widget immediately, use `issue_altcha` and `ver
 
 ## 3. Interactive Rotate-to-Upright Puzzle (`feature = "puzzle"`)
 
-`RotateEngine` crops an anti-aliased circular disc (from a procedural upright pointer scene or your own custom `.image(img)`), rotates it with bilinear interpolation, and verifies the user's clockwise rotation angle modulo 360° within `±tolerance_deg`.
+`RotateEngine` crops an anti-aliased circular disc (from a procedural upright pointer scene or a custom `.images(vec![...])` photo pool), rotates it with bilinear interpolation, encrypts `(expected_angle_deg, tolerance_deg)` inside the token, and verifies the user's clockwise rotation angle modulo 360° within `±tolerance_deg`.
 
 ```rust
 #[cfg(all(feature = "puzzle", feature = "png"))]
@@ -119,6 +121,7 @@ If you want a ready-made browser widget immediately, use `issue_altcha` and `ver
         .build();
 
     let service = CaptchaService::new(engine, SecretKey::new("server-secret"))
+        .consume_on_attempt(true)
         .replay_store(InMemoryReplayStore::new(50_000));
 
     let issued = service.issue().unwrap();

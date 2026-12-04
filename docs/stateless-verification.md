@@ -117,6 +117,7 @@ Every verification failure maps cleanly to an HTTP status and user action:
 | `WrongSolution` | `400 Bad Request` | Incorrect input; prompt user to retry or refresh |
 | `Expired` | `400 Bad Request` / `410 Gone` | Challenge timed out; fetch a fresh challenge |
 | `Replayed` | `409 Conflict` / `400 Bad Request` | Token already used; fetch a fresh challenge |
+| `ReplayStoreError(_)` | `503 Service Unavailable` | Replay store capacity exhausted or Redis/SQL outage (fail closed) |
 | `InvalidToken` | `400 Bad Request` | Malformed token string |
 | `InvalidSignature` | `401 Unauthorized` / `400 Bad Request` | Tampered token or rotated secret mismatch |
 | `DomainMismatch` | `400 Bad Request` | Token from a different engine (e.g., slider token sent to text route) |
@@ -125,7 +126,31 @@ Every verification failure maps cleanly to an HTTP status and user action:
 
 ---
 
-## Clock Skew & Secret Hygiene
+## Single-Attempt Mode, Secret Rotation & Explicit Clocks (WASM)
 
-- **`SecretKey`**: Load from an environment variable or secret manager (`>= 32` random bytes). Its `Debug` impl always prints `SecretKey([REDACTED])` so secrets never leak in logs.
+- **`consume_on_attempt(true)`**: Strongly recommended for low-entropy challenges (`SliderEngine`, `RotateEngine`, `ChallengeMode::Math`). Burns `jti` immediately after authenticating signature, domain, and expiry so bots cannot brute-force multiple guesses against a single token.
+- **Zero-downtime secret rotation**: Register previous keys with `.fallback_secret(old_key)` (or `.fallback_secrets([...])`, up to 8 keys). New challenges always sign with the primary key; verification tries the primary key first and falls back to registered keys on `InvalidSignature`.
+- **WASM & deterministic clocks**: Use `issue_at(now_unix, ttl)`, `verify_at(token, response, now_unix)`, and `verify_at_async(token, response, now_unix, &store)` to avoid calling `SystemTime::now()` on `wasm32-unknown-unknown` targets or in deterministic tests.
+- **`SecretKey`**: Load from an environment variable or secret manager (`>= 32` random bytes). Its `Debug` impl always prints `SecretKey([REDACTED])`, and its backing buffer is wiped when the last clone drops.
 - **`leeway`**: Defaults to `Duration::ZERO` (strict). In multi-node clusters with slight NTP drift, set `.leeway(Duration::from_secs(5))`.
+
+```rust
+use captcha_rs::prelude::*;
+use std::time::Duration;
+
+let old_secret = SecretKey::new("secret-v1");
+let new_secret = SecretKey::new("secret-v2");
+let old_svc = CaptchaService::new(TextEngine::builder().text("ROT8").build(), old_secret.clone());
+
+let now = 1_800_000_000u64;
+let issued = old_svc.issue_at(now, Duration::from_secs(300)).unwrap();
+
+let rotated = CaptchaService::new(TextEngine::builder().text("ROT8").build(), new_secret)
+    .fallback_secret(old_secret)
+    .consume_on_attempt(true)
+    .replay_store(InMemoryReplayStore::new(50_000));
+
+// Old in-flight token still verifies during rollout, and burns on first attempt
+rotated.verify_at(issued.token(), "ROT8", now + 10).unwrap();
+assert_eq!(rotated.verify_at(issued.token(), "ROT8", now + 10), Err(VerifyError::Replayed));
+```

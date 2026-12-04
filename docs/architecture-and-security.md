@@ -89,12 +89,14 @@ assert_eq!(service.verify(issued.token(), "4242"), Err(VerifyError::Replayed));
 
 | Property | Implementation |
 | :--- | :--- |
-| **Secret Isolation** | `SecretKey` redacts bytes in `Debug`; separate SHA-256 domain-derived keys are used for answer sealing vs. outer token MAC vs. JWT signing |
-| **Salted Answer Digests** | Every issued token generates a fresh 128-bit CSPRNG `jti`; identical answers produce distinct sealed digests |
+| **Secret Isolation & Wiping** | `SecretKey` redacts bytes in `Debug`, wipes backing memory on drop, and derives separate SHA-256 domain keys for answer sealing, puzzle masking, outer token MAC, and JWT signing |
+| **Confidential Sealed Targets** | `TextEngine` HMACs answers with per-token 128-bit `jti`; `SliderEngine` and `RotateEngine` encrypt `(target, tolerance)` with a per-token `(domain, key, jti)` keystream (encrypt-then-MAC) |
 | **Cross-Engine Isolation** | `E::DOMAIN` is authenticated inside every token; submitting a `slider-v1` token to a `text-v1` service returns `VerifyError::DomainMismatch` |
-| **Constant-Time Checks** | Outer MACs, answer digests, and PoW signatures compare with `subtle::ConstantTimeEq` |
-| **Strict Expiration** | Default `leeway = Duration::ZERO` (no hidden 60-second grace window) |
-| **Replay Protection** | `ReplayStore` / `AsyncReplayStore` burn `"{DOMAIN}:{jti}"` on verification; `InMemoryReplayStore` enforces strict `max_entries` bounds with TTL eviction |
+| **Constant-Time Checks** | Outer MACs, answer digests, PoW proofs, and field hashes compare with `subtle::ConstantTimeEq` |
+| **Strict Expiration & WASM Clocks** | Default `leeway = Duration::ZERO`; explicit `issue_at` / `verify_at` / `verify_at_async` avoid `SystemTime::now()` on `wasm32-unknown-unknown` |
+| **Fail-Closed Replay Protection** | `ReplayStore` / `AsyncReplayStore` burn `"{DOMAIN}:{jti}"` (optionally on first attempt via `.consume_on_attempt(true)`); `InMemoryReplayStore` uses an `O(log n)` min-heap for TTL expiry and fails closed with `VerifyError::ReplayStoreError` instead of evicting live tokens |
+| **Hardened Vector SVG** | `to_svg()` bakes rotation, skew, translation, and wave warps directly into `<path>` coordinates (no `transform` attributes), warps ghost grids, and shuffles DOM path order |
+| **Zero-Downtime Key Rotation** | `CaptchaService::fallback_secret` / `fallback_secrets` allow verifying in-flight tokens signed with rotated keys (max 8 fallback keys) |
 | **DoS Clamping** | Every visual/PoW/puzzle parameter is clamped before allocation |
 
 ### DoS Clamping Bounds
@@ -110,9 +112,11 @@ assert_eq!(service.verify(issued.token(), "4242"), Err(VerifyError::Replayed));
 | `char_offset_jitter` / `char_overlap` | `0..=30` px / `-20..=20` px |
 | Custom `filters` | max `32` per engine |
 | `PowEngine::new(max_number)` | `10..=10_000_000` |
-| `SliderBuilder` `width` / `height` / `piece_size` / `tolerance` | `120..=1200` / `80..=800` / `24..=120` / `1..=30` |
+| `SliderBuilder` `width` / `height` / `piece_size` / `tolerance` / `decoys` | `120..=1200` / `80..=800` / `24..=120` / `1..=30` / `0..=3` |
+| `SliderBuilder::backgrounds` / `RotateBuilder::images` | max `64` images per pool |
 | `RotateBuilder` `size` / `tolerance_deg` | `80..=600` / `2..=45°` |
-| `InMemoryReplayStore::new(max_entries)` | minimum `16`, strictly bounded |
+| `CaptchaService::fallback_secrets` | max `8` fallback keys |
+| `InMemoryReplayStore::new(max_entries)` | minimum `16`, fail-closed when full of unexpired entries |
 
 ---
 

@@ -1,3 +1,4 @@
+use crate::core::replay::now_unix_secs;
 use crate::core::secret::SecretKey;
 use crate::error::{CaptchaError, VerifyError};
 use crate::token::{TokenCodec, TokenPayload};
@@ -62,14 +63,27 @@ impl TokenCodec for JwtTokenCodec {
         token: &str,
         leeway_secs: u64,
     ) -> Result<TokenPayload, VerifyError> {
+        let now = now_unix_secs()?;
+        self.decode_at(key, expected_domain, token, leeway_secs, now)
+    }
+
+    fn decode_at(
+        &self,
+        key: &SecretKey,
+        expected_domain: &str,
+        token: &str,
+        leeway_secs: u64,
+        now_unix: u64,
+    ) -> Result<TokenPayload, VerifyError> {
         let signing_key = derive_jwt_key(key.as_bytes());
         let mut validation = Validation::default();
-        validation.leeway = leeway_secs;
+        // Enforce exp deterministically against `now_unix` below
+        validation.validate_exp = false;
+        validation.leeway = 0;
 
         let token_data =
             decode::<JwtClaims>(token, &DecodingKey::from_secret(&signing_key), &validation)
                 .map_err(|err| match err.kind() {
-                    jsonwebtoken::errors::ErrorKind::ExpiredSignature => VerifyError::Expired,
                     jsonwebtoken::errors::ErrorKind::InvalidSignature => {
                         VerifyError::InvalidSignature
                     }
@@ -79,6 +93,10 @@ impl TokenCodec for JwtTokenCodec {
         let claims = token_data.claims;
         if claims.dom != expected_domain {
             return Err(VerifyError::DomainMismatch);
+        }
+
+        if now_unix > claims.exp.saturating_add(leeway_secs) {
+            return Err(VerifyError::Expired);
         }
 
         let jti_bytes = URL_SAFE_NO_PAD

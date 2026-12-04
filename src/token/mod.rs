@@ -31,6 +31,8 @@ pub struct TokenPayload {
     pub sealed: Vec<u8>,
 }
 
+const MAX_FALLBACK_KEYS: usize = 8;
+
 /// Pluggable wire codec for signing and verifying stateless CAPTCHA tokens.
 ///
 /// Built-in implementations:
@@ -47,7 +49,7 @@ pub trait TokenCodec: Send + Sync {
         sealed: &[u8],
     ) -> Result<String, CaptchaError>;
 
-    /// Authenticates, domain-checks, expiration-checks, and decodes a token.
+    /// Authenticates, domain-checks, expiration-checks, and decodes a token using the system clock.
     fn decode(
         &self,
         key: &SecretKey,
@@ -55,6 +57,22 @@ pub trait TokenCodec: Send + Sync {
         token: &str,
         leeway_secs: u64,
     ) -> Result<TokenPayload, VerifyError>;
+
+    /// Timestamp-explicit variant of [`TokenCodec::decode`] for deterministic tests and
+    /// `wasm32-unknown-unknown` targets where `SystemTime::now()` is unavailable.
+    ///
+    /// Defaults to delegating to [`TokenCodec::decode`].
+    fn decode_at(
+        &self,
+        key: &SecretKey,
+        expected_domain: &str,
+        token: &str,
+        leeway_secs: u64,
+        now_unix: u64,
+    ) -> Result<TokenPayload, VerifyError> {
+        let _ = now_unix;
+        self.decode(key, expected_domain, token, leeway_secs)
+    }
 }
 
 /// A freshly issued challenge paired with its signed stateless verification token.
@@ -93,9 +111,11 @@ impl<Ch> IssuedChallenge<Ch> {
 pub struct CaptchaService<E, C = HmacTokenCodec> {
     engine: Arc<E>,
     secret: SecretKey,
+    fallback_keys: Arc<[SecretKey]>,
     codec: Arc<C>,
     ttl: Duration,
     leeway: Duration,
+    consume_on_attempt: bool,
     replay_store: Option<Arc<dyn ReplayStore>>,
 }
 
@@ -104,9 +124,11 @@ impl<E, C> Clone for CaptchaService<E, C> {
         Self {
             engine: Arc::clone(&self.engine),
             secret: self.secret.clone(),
+            fallback_keys: Arc::clone(&self.fallback_keys),
             codec: Arc::clone(&self.codec),
             ttl: self.ttl,
             leeway: self.leeway,
+            consume_on_attempt: self.consume_on_attempt,
             replay_store: self.replay_store.clone(),
         }
     }
@@ -116,8 +138,10 @@ impl<E, C> std::fmt::Debug for CaptchaService<E, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CaptchaService")
             .field("secret", &self.secret)
+            .field("fallback_keys", &self.fallback_keys.len())
             .field("ttl", &self.ttl)
             .field("leeway", &self.leeway)
+            .field("consume_on_attempt", &self.consume_on_attempt)
             .field("has_replay_store", &self.replay_store.is_some())
             .finish()
     }
@@ -137,9 +161,11 @@ impl<E: Engine, C: TokenCodec> CaptchaService<E, C> {
         Self {
             engine: Arc::new(engine),
             secret: secret.into(),
+            fallback_keys: Arc::from([]),
             codec: Arc::new(codec),
             ttl: Duration::from_secs(300),
             leeway: Duration::ZERO,
+            consume_on_attempt: false,
             replay_store: None,
         }
     }
@@ -155,6 +181,53 @@ impl<E: Engine, C: TokenCodec> CaptchaService<E, C> {
     #[must_use]
     pub fn leeway(mut self, leeway: Duration) -> Self {
         self.leeway = leeway;
+        self
+    }
+
+    /// Registers a secondary verification key for zero-downtime secret rotation (max 8 keys).
+    ///
+    /// New challenges are always signed with the primary key; verification tries the primary
+    /// key first and falls back to registered secondary keys on [`VerifyError::InvalidSignature`].
+    #[must_use]
+    pub fn fallback_secret(mut self, secret: impl Into<SecretKey>) -> Self {
+        let mut keys = self.fallback_keys.to_vec();
+        if keys.len() < MAX_FALLBACK_KEYS {
+            keys.push(secret.into());
+        }
+        self.fallback_keys = Arc::from(keys);
+        self
+    }
+
+    /// Registers multiple secondary verification keys for zero-downtime secret rotation (max 8 keys).
+    #[must_use]
+    pub fn fallback_secrets<I, K>(mut self, secrets: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<SecretKey>,
+    {
+        let mut keys = self.fallback_keys.to_vec();
+        for s in secrets {
+            if keys.len() >= MAX_FALLBACK_KEYS {
+                break;
+            }
+            keys.push(s.into());
+        }
+        self.fallback_keys = Arc::from(keys);
+        self
+    }
+
+    /// Controls whether tokens are burned in the replay store on the **first** verification
+    /// attempt (even if the submitted solution is wrong).
+    ///
+    /// - `false` (default): burns the token only after `verify_sealed` succeeds (lets humans
+    ///   retry typos on high-entropy text CAPTCHAs).
+    /// - `true` (**strongly recommended** for low-entropy engines such as `SliderEngine`,
+    ///   `RotateEngine`, and `ChallengeMode::Math`): burns `jti` immediately after verifying
+    ///   signature, domain, and expiry so bots cannot brute-force multiple guesses against a
+    ///   single token.
+    #[must_use]
+    pub fn consume_on_attempt(mut self, enabled: bool) -> Self {
+        self.consume_on_attempt = enabled;
         self
     }
 
@@ -188,9 +261,21 @@ impl<E: Engine, C: TokenCodec> CaptchaService<E, C> {
         &self,
         ttl: Duration,
     ) -> Result<IssuedChallenge<E::Challenge>, CaptchaError> {
-        let (challenge, secret_payload) = self.engine.create()?;
         let now = now_unix_secs().map_err(|_| CaptchaError::ClockError)?;
-        let exp = now.saturating_add(ttl.as_secs());
+        self.issue_at(now, ttl)
+    }
+
+    /// Issues a new challenge and signed token using an explicit Unix timestamp (`now_unix`).
+    ///
+    /// Never touches `SystemTime::now()`, making it safe on `wasm32-unknown-unknown` targets
+    /// and deterministic in unit tests.
+    pub fn issue_at(
+        &self,
+        now_unix: u64,
+        ttl: Duration,
+    ) -> Result<IssuedChallenge<E::Challenge>, CaptchaError> {
+        let (challenge, secret_payload) = self.engine.create()?;
+        let exp = now_unix.saturating_add(ttl.as_secs());
 
         let mut jti = [0u8; 16];
         rand::rng().fill_bytes(&mut jti);
@@ -207,23 +292,72 @@ impl<E: Engine, C: TokenCodec> CaptchaService<E, C> {
         })
     }
 
+    /// Decodes `token` using the primary key or any registered fallback key.
+    fn decode_with_keyring(
+        &self,
+        token: &str,
+        now_unix: u64,
+    ) -> Result<(TokenPayload, &SecretKey), VerifyError> {
+        let leeway_secs = self.leeway.as_secs();
+        match self
+            .codec
+            .decode_at(&self.secret, E::DOMAIN, token, leeway_secs, now_unix)
+        {
+            Ok(payload) => Ok((payload, &self.secret)),
+            Err(VerifyError::InvalidSignature) if !self.fallback_keys.is_empty() => {
+                for key in self.fallback_keys.iter() {
+                    match self
+                        .codec
+                        .decode_at(key, E::DOMAIN, token, leeway_secs, now_unix)
+                    {
+                        Ok(payload) => return Ok((payload, key)),
+                        Err(VerifyError::InvalidSignature) => continue,
+                        Err(other) => return Err(other),
+                    }
+                }
+                Err(VerifyError::InvalidSignature)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     /// Synchronously verifies `response` against `token`.
     ///
     /// Checks cryptographic signature, engine domain, expiration, answer/tolerance,
     /// and (when configured) burns the token's `jti` in the attached [`ReplayStore`].
     pub fn verify(&self, token: &str, response: E::Response<'_>) -> Result<(), VerifyError> {
-        let payload = self
-            .codec
-            .decode(&self.secret, E::DOMAIN, token, self.leeway.as_secs())?;
+        let now = now_unix_secs()?;
+        self.verify_at(token, response, now)
+    }
+
+    /// Synchronously verifies `response` against `token` using an explicit Unix timestamp
+    /// (`now_unix`).
+    ///
+    /// Never touches `SystemTime::now()`, making it safe on `wasm32-unknown-unknown` targets
+    /// and deterministic in unit tests.
+    pub fn verify_at(
+        &self,
+        token: &str,
+        response: E::Response<'_>,
+        now_unix: u64,
+    ) -> Result<(), VerifyError> {
+        let (payload, matched_key) = self.decode_with_keyring(token, now_unix)?;
+
+        let effective_exp = payload.exp.saturating_add(self.leeway.as_secs());
+
+        if self.consume_on_attempt
+            && let Some(store) = &self.replay_store
+        {
+            consume_sync::<E>(store.as_ref(), &payload.jti, effective_exp, now_unix)?;
+        }
 
         self.engine
-            .verify_sealed(&payload.sealed, response, &self.secret, &payload.jti)?;
+            .verify_sealed(&payload.sealed, response, matched_key, &payload.jti)?;
 
-        if let Some(store) = &self.replay_store {
-            let jti_key = format!("{}:{}", E::DOMAIN, URL_SAFE_NO_PAD.encode(payload.jti));
-            if !store.consume(&jti_key, payload.exp) {
-                return Err(VerifyError::Replayed);
-            }
+        if !self.consume_on_attempt
+            && let Some(store) = &self.replay_store
+        {
+            consume_sync::<E>(store.as_ref(), &payload.jti, effective_exp, now_unix)?;
         }
 
         Ok(())
@@ -237,18 +371,68 @@ impl<E: Engine, C: TokenCodec> CaptchaService<E, C> {
         response: E::Response<'_>,
         store: &(impl AsyncReplayStore + ?Sized),
     ) -> Result<(), VerifyError> {
-        let payload = self
-            .codec
-            .decode(&self.secret, E::DOMAIN, token, self.leeway.as_secs())?;
+        let now = now_unix_secs()?;
+        self.verify_at_async(token, response, now, store).await
+    }
+
+    /// Asynchronously verifies `response` against `token` using an explicit Unix timestamp
+    /// (`now_unix`) and a distributed [`AsyncReplayStore`].
+    pub async fn verify_at_async(
+        &self,
+        token: &str,
+        response: E::Response<'_>,
+        now_unix: u64,
+        store: &(impl AsyncReplayStore + ?Sized),
+    ) -> Result<(), VerifyError> {
+        let (payload, matched_key) = self.decode_with_keyring(token, now_unix)?;
+        let effective_exp = payload.exp.saturating_add(self.leeway.as_secs());
+
+        if self.consume_on_attempt {
+            consume_async::<E>(store, &payload.jti, effective_exp, now_unix).await?;
+        }
 
         self.engine
-            .verify_sealed(&payload.sealed, response, &self.secret, &payload.jti)?;
+            .verify_sealed(&payload.sealed, response, matched_key, &payload.jti)?;
 
-        let jti_key = format!("{}:{}", E::DOMAIN, URL_SAFE_NO_PAD.encode(payload.jti));
-        if !store.consume_async(&jti_key, payload.exp).await {
-            return Err(VerifyError::Replayed);
+        if !self.consume_on_attempt {
+            consume_async::<E>(store, &payload.jti, effective_exp, now_unix).await?;
         }
 
         Ok(())
+    }
+}
+
+fn format_jti_key(domain: &str, jti: &[u8; 16]) -> String {
+    format!("{domain}:{}", URL_SAFE_NO_PAD.encode(jti))
+}
+
+fn consume_sync<E: Engine>(
+    store: &dyn ReplayStore,
+    jti: &[u8; 16],
+    effective_exp: u64,
+    now_unix: u64,
+) -> Result<(), VerifyError> {
+    let jti_key = format_jti_key(E::DOMAIN, jti);
+    match store.try_consume_at(&jti_key, effective_exp, now_unix) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(VerifyError::Replayed),
+        Err(msg) => Err(VerifyError::ReplayStoreError(msg)),
+    }
+}
+
+async fn consume_async<E: Engine>(
+    store: &(impl AsyncReplayStore + ?Sized),
+    jti: &[u8; 16],
+    effective_exp: u64,
+    now_unix: u64,
+) -> Result<(), VerifyError> {
+    let jti_key = format_jti_key(E::DOMAIN, jti);
+    match store
+        .try_consume_at_async(&jti_key, effective_exp, now_unix)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(VerifyError::Replayed),
+        Err(msg) => Err(VerifyError::ReplayStoreError(msg)),
     }
 }

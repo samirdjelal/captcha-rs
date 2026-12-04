@@ -45,6 +45,9 @@ CaptchaService::with_codec(engine: E, secret: impl Into<SecretKey>, codec: C) ->
 // Builder methods (all #[must_use], Clone + Send + Sync):
 .ttl(Duration)                                    // default: 300s
 .leeway(Duration)                                 // default: 0s (strict)
+.fallback_secret(impl Into<SecretKey>)            // zero-downtime key rotation (max 8)
+.fallback_secrets(impl IntoIterator<Item = K>)
+.consume_on_attempt(bool)                         // burn jti on first attempt (recommended for Slider/Rotate/Math)
 .replay_store(impl ReplayStore + 'static)         // e.g., InMemoryReplayStore::new(100_000)
 .shared_replay_store(Arc<dyn ReplayStore>)
 
@@ -52,8 +55,11 @@ CaptchaService::with_codec(engine: E, secret: impl Into<SecretKey>, codec: C) ->
 .engine() -> &E
 .issue() -> Result<IssuedChallenge<E::Challenge>, CaptchaError>
 .issue_with_ttl(Duration) -> Result<IssuedChallenge<E::Challenge>, CaptchaError>
+.issue_at(now_unix: u64, ttl: Duration) -> Result<IssuedChallenge<E::Challenge>, CaptchaError> // WASM-safe clock
 .verify(token: &str, response: E::Response<'_>) -> Result<(), VerifyError>
+.verify_at(token: &str, response: E::Response<'_>, now_unix: u64) -> Result<(), VerifyError>
 .verify_async(token: &str, response: E::Response<'_>, store: &(impl AsyncReplayStore + ?Sized)) -> Future<Output = Result<(), VerifyError>>
+.verify_at_async(token: &str, response: E::Response<'_>, now_unix: u64, store: &(impl AsyncReplayStore + ?Sized)) -> Future<Output = Result<(), VerifyError>>
 ```
 
 `IssuedChallenge<Ch>`: fields `pub challenge: Ch`, `pub token: String`, `pub expires_at: u64`; methods `.token() -> &str`, `.into_parts() -> (Ch, String)`.
@@ -61,22 +67,26 @@ CaptchaService::with_codec(engine: E, secret: impl Into<SecretKey>, codec: C) ->
 ### Replay Stores & Secret Key (always available)
 
 ```rust,ignore
-SecretKey::new(impl AsRef<[u8]>) // Clone, Debug prints "SecretKey([REDACTED])"; From<&str|String|&[u8]|Vec<u8>>
+SecretKey::new(impl AsRef<[u8]>) // Clone, zeroed on drop, Debug prints "SecretKey([REDACTED])"; From<&str|String|&[u8]|Vec<u8>>
 
 pub trait ReplayStore: Send + Sync {
     fn consume(&self, token_id: &str, expires_at_unix: u64) -> bool; // true = first use, false = replay
+    fn try_consume(&self, token_id: &str, expires_at_unix: u64) -> Result<bool, String>; // default delegates to consume
+    fn try_consume_at(&self, token_id: &str, expires_at_unix: u64, now_unix: u64) -> Result<bool, String>;
 }
 pub trait AsyncReplayStore: Send + Sync {
     fn consume_async<'a>(&'a self, token_id: &'a str, expires_at_unix: u64) -> ReplayFuture<'a>;
+    fn try_consume_async<'a>(&'a self, token_id: &'a str, expires_at_unix: u64) -> ReplayResultFuture<'a>;
+    fn try_consume_at_async<'a>(&'a self, token_id: &'a str, expires_at_unix: u64, now_unix: u64) -> ReplayResultFuture<'a>;
 }
 
-InMemoryReplayStore::new(max_entries: usize) // bounded, Clone + Send + Sync, implements BOTH ReplayStore and AsyncReplayStore
+InMemoryReplayStore::new(max_entries: usize) // O(log n) min-heap expiry, fail-closed capacity, implements BOTH ReplayStore and AsyncReplayStore
 ```
 
 ### Errors (`#[non_exhaustive]`)
 
 - `CaptchaError`: `InvalidFont(String)`, `EmptyFontPool`, `Encoding(String)`, `Io(String)`, `UnsupportedFormat(&'static str)`, `InvalidParameter(&'static str)`, `ClockError`.
-- `VerifyError`: `InvalidToken`, `InvalidSignature`, `DomainMismatch`, `Expired`, `Replayed`, `WrongSolution`, `MalformedPayload`, `ClockError`.
+- `VerifyError`: `InvalidToken`, `InvalidSignature`, `DomainMismatch`, `Expired`, `Replayed`, `WrongSolution`, `MalformedPayload`, `ClockError`, `ReplayStoreError(String)`.
 
 ### Text & Math Engine (`feature = "text"`)
 
@@ -95,7 +105,7 @@ TextEngine::preset(Difficulty) -> TextEngineBuilder
 
 `TextChallenge` methods (lazy `OnceLock` raster cache):
 - Metadata: `.answer() -> &str`, `.prompt() -> &str`, `.width() -> u32`, `.height() -> u32`, `.is_dark() -> bool`, `.matches(&str) -> bool`
-- Zero-raster outputs: `.to_svg() -> String` (`svg`), `.to_svg_data_uri() -> String` (`svg`), `.to_wav() -> Vec<u8>` (`audio`), `.to_audio_data_uri() -> String` (`audio`)
+- Zero-raster outputs: `.to_svg() -> String` (`svg`, baked transforms + shuffled DOM), `.to_svg_data_uri() -> String` (`svg`), `.to_wav() -> Vec<u8>` (`audio`), `.to_wav_with(&dyn AudioVoice) -> Vec<u8>` (`audio`), `.to_audio_data_uri() -> String` (`audio`), `.to_audio_data_uri_with(&dyn AudioVoice) -> String` (`audio`)
 - Lazy raster outputs: `.to_image() -> &DynamicImage`, `.into_image() -> DynamicImage`, `.to_bytes(ImageFormat) -> Result<Vec<u8>, CaptchaError>`, `.to_data_uri(ImageFormat) -> Result<String, CaptchaError>`, `.to_jpeg_bytes(u8)`, `.to_jpeg_data_uri(u8)`, `.to_png_bytes()`, `.to_png_data_uri()`, `.to_webp_bytes()`, `.to_webp_data_uri()`, `.save(impl AsRef<Path>) -> Result<(), CaptchaError>`
 
 `ImageFormat`: `ImageFormat::Jpeg { quality: u8 }` (or `ImageFormat::jpeg(80)`, `ImageFormat::jpeg_default()`), `ImageFormat::Png`, `ImageFormat::Webp`.
@@ -103,9 +113,9 @@ TextEngine::preset(Difficulty) -> TextEngineBuilder
 ### Proof-of-Work Engine (`feature = "pow"`)
 
 ```rust,ignore
-PowEngine::new(max_number: u64) // clamped 10..=10_000_000; Default = 50_000
+PowEngine::new(max_number: u64).with_algorithm(PowAlgorithm::Sha256 | Sha384 | Sha512) // clamped 10..=10_000_000; Default = 50_000
 // Unified mode: Engine::Response<'a> = u64 (nonce); PowChallenge::solve() -> Option<u64>
-// ALTCHA drop-in mode:
+// ALTCHA drop-in mode (plus timestamp-explicit `*_at` variants for WASM):
 engine.issue_altcha(&secret, ttl) -> Result<AltchaChallenge, CaptchaError>
 AltchaChallenge::solve() -> Option<AltchaSolution>
 AltchaSolution::from_base64(&str) -> Result<Self, VerifyError>
@@ -113,18 +123,19 @@ AltchaSolution::to_base64(&self) -> Result<String, CaptchaError>
 PowEngine::verify_altcha(&secret, &solution, leeway, Option<&dyn ReplayStore>) -> Result<(), VerifyError>
 PowEngine::verify_altcha_base64(&secret, encoded, leeway, Option<&dyn ReplayStore>) -> Result<(), VerifyError>
 PowEngine::verify_altcha_base64_async(&secret, encoded, leeway, &async_store).await -> Result<(), VerifyError>
+PowEngine::verify_fields_hash(&[&str], expected_hex, PowAlgorithm) -> Result<(), VerifyError>
 ```
 
 ### Interactive Puzzles (`feature = "puzzle"`)
 
 ```rust,ignore
-// SliderEngine (Engine::Response<'a> = i32 submitted_x):
-SliderEngine::builder().size(300, 150).piece_size(44).tolerance(6).dark_mode(true).build()
+// SliderEngine (Engine::Response<'a> = i32 submitted_x; encrypted sealed target; randomized jigsaw edges):
+SliderEngine::builder().size(300, 150).piece_size(44).tolerance(6).decoys(1).backgrounds(pool).dark_mode(true).build()
 // SliderChallenge: .background(), .piece(), .y(), .expected_x() [SERVER ONLY!], .tolerance(),
 //                  .background_bytes(fmt), .background_data_uri(fmt), .piece_bytes(fmt), .piece_data_uri(fmt)
 
-// RotateEngine (Engine::Response<'a> = i32 submitted_angle_deg, 360-deg wraparound aware):
-RotateEngine::builder().size(180).tolerance_deg(12).dark_mode(true).build()
+// RotateEngine (Engine::Response<'a> = i32 submitted_angle_deg; encrypted sealed target; 360-deg wraparound aware):
+RotateEngine::builder().size(180).tolerance_deg(12).images(pool).dark_mode(true).build()
 // RotateChallenge: .image(), .expected_angle_deg() [SERVER ONLY!], .tolerance_deg(),
 //                  .to_bytes(fmt), .to_data_uri(fmt)
 ```

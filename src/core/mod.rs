@@ -8,7 +8,9 @@ pub mod replay;
 pub mod secret;
 
 pub use format::ImageFormat;
-pub use replay::{AsyncReplayStore, InMemoryReplayStore, ReplayFuture, ReplayStore};
+pub use replay::{
+    AsyncReplayStore, InMemoryReplayStore, ReplayFuture, ReplayResultFuture, ReplayStore,
+};
 pub use secret::SecretKey;
 
 use crate::error::CaptchaError;
@@ -40,8 +42,12 @@ pub trait Engine: Send + Sync {
 
     /// Seals `secret` into a compact, domain-bound byte payload protected by `(key, jti)`.
     ///
-    /// Engines carrying text answers MUST hash/MAC the answer using `(key, jti)` here so
-    /// plaintext solutions are never exposed inside Base64-decodable tokens.
+    /// # Security Invariant
+    /// Token codecs authenticate `sealed` with an outer MAC/signature but encode the payload
+    /// in Base64URL without outer encryption. Engines carrying confidential targets (text
+    /// answers, puzzle coordinates, rotation angles, etc.) **MUST** either HMAC/hash the
+    /// secret or encrypt it with a keystream derived from `(key, jti)` here so plaintext
+    /// answers can never be read by decoding the token.
     #[cfg(feature = "token")]
     fn seal(&self, secret: &Self::Secret, key: &SecretKey, jti: &[u8; 16]) -> Vec<u8>;
 

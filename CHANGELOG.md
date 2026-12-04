@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v1.0.1 (2026-12-04)
+
+Security hardening, WASM-safe explicit clock APIs, replay-store resilience, and multi-algorithm PoW / puzzle / SVG / audio upgrades.
+
+### Security
+
+- **Encrypted Puzzle Tokens (Encrypt-then-MAC)**: `SliderEngine` and `RotateEngine` now encrypt their sealed `(target, tolerance)` payloads with a per-token `(domain, key, jti)` keystream before outer MAC signing so Base64-decoding tokens never exposes target coordinates or angles.
+- **Single-Attempt Brute-Force Protection**: Added `CaptchaService::consume_on_attempt(true)` to burn `jti` immediately after signature/domain/expiry validation (blocking multi-guess probing on low-entropy Slider, Rotate, and Math challenges).
+- **Fail-Closed Replay Store & Leeway Window Fix**: Upgraded `InMemoryReplayStore` to an `O(log n)` min-heap for TTL expiration that fails closed with `VerifyError::ReplayStoreError` when capacity is filled by unexpired entries (preventing eviction-based replay). Retained replay guards through `exp + leeway` (`exp >= now`) so tokens cannot be replayed during their final valid second or leeway window.
+- **Secret Memory Hygiene**: `SecretKey` now wipes its backing byte buffer on drop in pure safe Rust.
+- **Hardened Vector SVG**: `to_svg()` now bakes rotation, skew, translation, and wave warps directly into `<path>` coordinates (removing plaintext `transform="..."` attributes), warps ghost grids with Bézier curves, interleaves matching-palette decoy slivers, and shuffles DOM path order.
+- **Overflow-Safe Puzzle Verification**: Prevented `i32` subtraction overflows on extreme inputs (`i32::MIN` / `i32::MAX`) in `SliderEngine` and `RotateEngine`.
+
+### Added
+
+- **WASM-Safe Explicit Clock APIs**: Added `TokenCodec::decode_at`, `CaptchaService::{issue_at, verify_at, verify_at_async}`, `InMemoryReplayStore::{consume_at, purge_expired_at}`, `ReplayStore::try_consume_at`, `AsyncReplayStore::try_consume_at_async`, and `PowEngine::{issue_altcha_at, verify_altcha_at, verify_altcha_base64_at, verify_altcha_base64_at_async}` so `wasm32-unknown-unknown` targets and deterministic tests never call `SystemTime::now()`.
+- **Zero-Downtime Secret Rotation**: Added `CaptchaService::fallback_secret` and `fallback_secrets` (up to 8 secondary verification keys).
+- **Fallible Replay Store Trait Methods**: Added `ReplayStore::try_consume`, `AsyncReplayStore::try_consume_async`, `ReplayResultFuture`, and `VerifyError::ReplayStoreError(String)` to distinguish backend/capacity failures (HTTP 503) from genuine replays (HTTP 409).
+- **Multi-Algorithm PoW & Form-Field Hashing**: Added `PowAlgorithm::{Sha256, Sha384, Sha512}`, `PowEngine::with_algorithm`, `PowEngine::verify_fields_hash`, and zero-allocation brute-force solving in `PowChallenge::solve` / `AltchaChallenge::solve`.
+- **Hardened Interactive Puzzles**: Randomized jigsaw tab/notch edges per challenge in `SliderEngine`, added `.decoys(0..=3)` mismatched recesses, and added multi-image pools (`SliderBuilder::backgrounds`, `RotateBuilder::images`, max 64).
+- **Pluggable Audio Voice & Pronunciation Fixes**: Added `AudioVoice` trait, `FormantVoice`, `TextChallenge::to_wav_with`, and `to_audio_data_uri_with`; added missing `'I'`, `'L'`, `'O'` phonemes and fixed Math mode multiplication (`'x'` -> `'×'` pronounced as `"times"`).
+
 ## v1.0.0 (2026-12-03)
 
 Major clean-break architectural redesign establishing a unified, idiomatic, zero-`unsafe` Rust 2024 CAPTCHA platform.
