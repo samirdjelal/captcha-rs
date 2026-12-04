@@ -86,3 +86,28 @@ pub use puzzle::{
     RotateBuilder, RotateChallenge, RotateEngine, RotateSecret, SliderBuilder, SliderChallenge,
     SliderEngine, SliderSecret,
 };
+
+// Compile- and execute-test all Rust code blocks inside `docs/*.md` on `cargo test --all-features`.
+#[cfg(all(doctest, feature = "full"))]
+mod _docs_doctests {
+    #[doc = include_str!("../docs/ai-reference.md")]
+    pub struct AiReference;
+    #[doc = include_str!("../docs/getting-started.md")]
+    pub struct GettingStarted;
+    #[doc = include_str!("../docs/text-and-media.md")]
+    pub struct TextAndMedia;
+    #[doc = include_str!("../docs/filters-theming-fonts.md")]
+    pub struct FiltersThemingFonts;
+    #[doc = include_str!("../docs/stateless-verification.md")]
+    pub struct StatelessVerification;
+    #[doc = include_str!("../docs/pow-and-puzzles.md")]
+    pub struct PowAndPuzzles;
+    #[doc = include_str!("../docs/macros.md")]
+    pub struct Macros;
+    #[doc = include_str!("../docs/web-integration.md")]
+    pub struct WebIntegration;
+    #[doc = include_str!("../docs/architecture-and-security.md")]
+    pub struct ArchitectureAndSecurity;
+    #[doc = include_str!("../docs/migration.md")]
+    pub struct Migration;
+}

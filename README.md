@@ -237,6 +237,23 @@ cargo test --all-features
 
 ---
 
+## Documentation
+
+Full guides and AI-agent references live in [`docs/`](docs/README.md):
+
+- **[Getting Started](docs/getting-started.md)** — installation, requirements, feature selection, quick start
+- **[Text, Math, SVG & Audio](docs/text-and-media.md)** — presets, modes, lazy `OnceLock` rendering, formats
+- **[Filters, Theming & Fonts](docs/filters-theming-fonts.md)** — palettes, SIL OFL fonts, per-char transforms, custom filters
+- **[Stateless Verification](docs/stateless-verification.md)** — `CaptchaService`, HMAC/JWT codecs, sync & async replay stores
+- **[Proof-of-Work & Puzzles](docs/pow-and-puzzles.md)** — `PowEngine`, `<altcha-widget>`, `SliderEngine`, `RotateEngine`
+- **[Declarative Macros](docs/macros.md)** — `captcha!`, `text_engine!`, `palette!`, `filters!`, `font_pool!`
+- **[Web & Client Recipes](docs/web-integration.md)** — Axum, Actix-web, Redis `AsyncReplayStore`, HTML/JS snippets
+- **[Architecture & Security](docs/architecture-and-security.md)** — custom `Engine`s, crypto model, DoS bounds, performance
+- **[Migration Guide (v0.5 -> v1)](docs/migration.md)** — breaking changes & upgrade mappings
+- **For AI Agents**: [`llms.txt`](llms.txt) & **[AI Quick Reference](docs/ai-reference.md)**
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE). Bundled fonts (`Liberation Sans/Serif/Mono Bold`) are licensed under the [SIL Open Font License 1.1](fonts/OFL-1.1.txt).
